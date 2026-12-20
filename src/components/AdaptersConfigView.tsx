@@ -1,6 +1,8 @@
 import React, { useCallback, useEffect, useState } from 'react';
 import type { EngineStatusResponse } from './types';
 import { StatusLabel } from './StatusLabel';
+import { EquitiesOrderBookLab } from './EquitiesOrderBookLab';
+import { ClmmTickLab } from './ClmmTickLab';
 
 interface LiveWatchRow {
   slot: number;
@@ -1083,11 +1085,17 @@ export function AdaptersConfigView({ status }: { status: EngineStatusResponse })
         )}
       </section>
 
+      {/* Phase 3 Equities Order-Book Lab (isolated FIXTURE mode) */}
+      <EquitiesOrderBookLab />
+
+      {/* Solana CLMM Tick-Array Lab (isolated FIXTURE mode) */}
+      <ClmmTickLab />
+
       {/* Multi-Market Adapter Registry */}
       <section className="bg-white border border-[#E2E8F0] rounded overflow-hidden">
         <div className="px-5 py-3.5 border-b border-[#E2E8F0]">
           <h3 className="text-sm font-semibold text-[#0F172A]">Multi-Market Adapter Registry (Tested vs. Unsupported)</h3>
-          <p className="text-xs text-[#64748B]">Core 6 agents remain venue-agnostic. Unsupported layouts and equity exchanges stay explicitly marked UNSUPPORTED until their tests pass.</p>
+          <p className="text-xs text-[#64748B]">Core 6 agents remain venue-agnostic. CLMM and equities are FIXTURE TESTED (live decoders/feeds remain pending).</p>
         </div>
         <div className="overflow-x-auto">
           <table className="w-full text-xs">

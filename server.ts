@@ -25,6 +25,13 @@ import { validatePolicy } from './src/engine/policy';
 import { evaluateRiskGovernor } from './src/engine/riskGovernor';
 import { computeAttribution, evaluateDataQuality } from './src/engine/services';
 import { evaluateLiveWatchSeries, type LiveWatchSample } from './src/engine/liveWatcher';
+import { runClmmScenario, type ClmmScenarioId } from './src/engine/clmmAdapter';
+import {
+  EQUITY_FIXTURE_PRESETS,
+  simulateEquitiesOrder,
+  type EquityVenue,
+  type VenueTradingState,
+} from './src/engine/equitiesAdapter';
 import { simulateBuy, simulateSell } from './src/engine/math';
 import {
   discoverRecentCpmmTarget,
@@ -621,6 +628,72 @@ async function startServer() {
         2
       )
     );
+  });
+
+  app.get('/api/equities/presets', (_req, res) => {
+    res.json({
+      dataset: 'FIXTURE_PHASE_3',
+      note: 'Deterministic isolated equities fixtures only — no live exchange feed or broker execution.',
+      presets: Object.entries(EQUITY_FIXTURE_PRESETS).map(([venue, p]) => ({
+        venue,
+        label: p.label,
+        symbol: p.identity.symbol,
+        currency: p.identity.currency,
+        default_quantity: p.quantity,
+        default_timestamp: p.timestamp,
+      })),
+    });
+  });
+
+  app.post('/api/equities/simulate', (req, res) => {
+    const venueRaw = String(req.body?.venue || 'NYSE').toUpperCase();
+    if (venueRaw !== 'NYSE' && venueRaw !== 'NASDAQ' && venueRaw !== 'ASX') {
+      res.status(400).json({ ok: false, error: 'Venue must be NYSE, NASDAQ, or ASX.' });
+      return;
+    }
+    const venue = venueRaw as EquityVenue;
+    const preset = EQUITY_FIXTURE_PRESETS[venue];
+    const side = req.body?.side === 'sell' ? 'sell' : 'buy';
+    const qtyNum = Number(req.body?.quantity);
+    const quantity = Number.isFinite(qtyNum) && qtyNum > 0 && qtyNum <= 100000 ? Math.floor(qtyNum) : preset.quantity;
+    const tradingStateRaw = String(req.body?.trading_state || preset.trading_state || 'NORMAL').toUpperCase();
+    const allowedStates: VenueTradingState[] = ['NORMAL', 'LULD_HALT', 'OPENING_AUCTION', 'CLOSING_AUCTION'];
+    const trading_state: VenueTradingState = allowedStates.includes(tradingStateRaw as VenueTradingState)
+      ? (tradingStateRaw as VenueTradingState)
+      : 'NORMAL';
+    const applySplit = Boolean(req.body?.apply_split);
+    const extendedHours = Boolean(req.body?.allow_extended_hours);
+    const forceAfterHours = Boolean(req.body?.force_after_hours);
+
+    const ts =
+      forceAfterHours && venue !== 'ASX'
+        ? 1781643600 // Tue 17:00 EDT (after-hours)
+        : forceAfterHours && venue === 'ASX'
+        ? 1781857800 // Fri 18:30 AEST (closed)
+        : preset.timestamp;
+
+    const result = simulateEquitiesOrder({
+      ...preset,
+      timestamp: ts,
+      side,
+      quantity,
+      trading_state,
+      split_ratio: applySplit ? { new_shares: 2, old_shares: 1 } : undefined,
+      allow_extended_hours: extendedHours,
+    });
+    res.json({ ok: true, result });
+  });
+
+  app.post('/api/clmm/simulate', (req, res) => {
+    const scenarioRaw = String(req.body?.scenario || 'cross_two_ranges');
+    const allowed: ClmmScenarioId[] = ['cross_two_ranges', 'out_of_range_fee', 'zero_liquidity_gap_exit'];
+    const scenario: ClmmScenarioId = allowed.includes(scenarioRaw as ClmmScenarioId)
+      ? (scenarioRaw as ClmmScenarioId)
+      : 'cross_two_ranges';
+    const feeRaw = Number(req.body?.fee_bps);
+    const feeBps = Number.isInteger(feeRaw) && feeRaw >= 0 && feeRaw <= 1000 ? feeRaw : 30;
+    const result = runClmmScenario(scenario, feeBps);
+    res.json({ ok: true, result });
   });
 
   app.get('/api/export', (_req, res) => {

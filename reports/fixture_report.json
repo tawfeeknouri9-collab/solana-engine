@@ -1,14 +1,14 @@
 {
-  "report_id": "fxrep_1797767782370",
-  "run_at": "2026-12-20T11:56:22.370Z",
-  "total_tests": 18,
-  "passed_tests": 18,
+  "report_id": "fxrep_1797777473345",
+  "run_at": "2026-12-20T14:37:53.345Z",
+  "total_tests": 24,
+  "passed_tests": 24,
   "failed_tests": 0,
   "all_critical_passed": true,
   "gate_summary": {
     "phase_1_solana": {
-      "passed": 15,
-      "total": 15,
+      "passed": 18,
+      "total": 18,
       "ok": true
     },
     "phase_2_replay": {
@@ -17,8 +17,8 @@
       "ok": true
     },
     "phase_3_equities": {
-      "passed": 1,
-      "total": 1,
+      "passed": 4,
+      "total": 4,
       "ok": true
     }
   },
@@ -318,6 +318,104 @@
           }
         ],
         "status": "PARTIAL"
+      }
+    },
+    {
+      "id": "FX-19",
+      "title": "NYSE LULD Halt & 2:1 Split Adjustment",
+      "category": "Adapters (Equities)",
+      "gate": "PHASE_3_EQUITIES",
+      "critical": false,
+      "passed": true,
+      "expected": "LULD_HALT blocked; 2-for-1 split halves ask price and fills 160 shares",
+      "actual": "halt=BLOCKED_HALT; split=FILLED avg=106.26",
+      "evidence": {
+        "halt_reason": "NYSE execution blocked during LULD_HALT.",
+        "split_avg": 106.26,
+        "notional_usd": 17001.6
+      }
+    },
+    {
+      "id": "FX-20",
+      "title": "NASDAQ Session Gate, Gap Resync & Partial Fill",
+      "category": "Adapters (Equities)",
+      "gate": "PHASE_3_EQUITIES",
+      "critical": false,
+      "passed": true,
+      "expected": "after-hours blocked; seq gap resynced; partial fill 100/150",
+      "actual": "after=BLOCKED_SESSION; resync=RESYNCED_FROM_SNAPSHOT; fill=100/150",
+      "evidence": {
+        "spread_bps": 2,
+        "slippage_bps": 3
+      }
+    },
+    {
+      "id": "FX-21",
+      "title": "ASX Sydney Hours, AUD FX & T+2 Settlement",
+      "category": "Adapters (Equities)",
+      "gate": "PHASE_3_EQUITIES",
+      "critical": false,
+      "passed": true,
+      "expected": "ASX regular open filled, AUD→USD timestamped, Fri trade settles Tue 2026-06-23 (T+2)",
+      "actual": "status=FILLED; usd=2941.69; settle=2026-06-23",
+      "evidence": {
+        "notional_local": 4423.6,
+        "notional_usd": 2941.69,
+        "settlement_date": "2026-06-23"
+      }
+    },
+    {
+      "id": "FX-22",
+      "title": "CLMM Tick-Array Crossing Math",
+      "category": "Adapters (CLMM)",
+      "gate": "PHASE_1_SOLANA",
+      "critical": false,
+      "passed": true,
+      "expected": "swap crosses R1 into R2 cleanly, skips unreached R3",
+      "actual": "status=FILLED; ranges=2; out=21465",
+      "evidence": {
+        "total_fee_raw": "91",
+        "end_sqrt_price": "1299393333"
+      }
+    },
+    {
+      "id": "FX-23",
+      "title": "CLMM Out-of-Range Fee Growth Isolation",
+      "category": "Adapters (CLMM)",
+      "gate": "PHASE_1_SOLANA",
+      "critical": false,
+      "passed": true,
+      "expected": "dormant out-of-range ticks accrue exactly 0 fee growth",
+      "actual": "active_fee=30; out_of_range_fee=0",
+      "evidence": {
+        "traces": [
+          {
+            "id": "R_DORMANT_LOW",
+            "delta": "0"
+          },
+          {
+            "id": "R_ACTIVE",
+            "delta": "150000"
+          },
+          {
+            "id": "R_DORMANT_HIGH",
+            "delta": "0"
+          }
+        ]
+      }
+    },
+    {
+      "id": "FX-24",
+      "title": "CLMM Zero-Liquidity Gap Exit Trap",
+      "category": "Adapters (CLMM)",
+      "gate": "PHASE_1_SOLANA",
+      "critical": false,
+      "passed": true,
+      "expected": "sell stops before empty tick gap; zero cash invented",
+      "actual": "status=PARTIAL_GAP_EXIT; gaps=1; unfilled=16959",
+      "evidence": {
+        "invented_exit_cash_raw": "0",
+        "amount_out_raw": "4000"
       }
     }
   ],

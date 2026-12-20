@@ -9,6 +9,13 @@ import { evaluateRiskGovernor } from './riskGovernor';
 import { SequenceGuard, validateInstrumentIdentity, walkOrderBook } from './multiMarket';
 import { evaluateLiveWatchSeries, formatRawAmount } from './liveWatcher';
 import {
+  EQUITY_FIXTURE_PRESETS,
+  checkMarketSession,
+  computeTPlus2SettlementDate,
+  simulateEquitiesOrder,
+} from './equitiesAdapter';
+import { runClmmScenario, simulateClmmSwap } from './clmmAdapter';
+import {
   decodeMigrationTransaction,
   PUMP_FUN_PROGRAM,
   PUMPSWAP_AMM_PROGRAM,
@@ -132,11 +139,12 @@ test('FX-11/12: SQLite WAL interrupted write rollback & EXIT_BLOCKED restart rec
     testPartialUniqueIndex: () => db.testPartialUniqueIndex(),
   });
   assert.equal(suite.all_critical_passed, true);
-  assert.equal(suite.total_tests, 18);
+  assert.equal(suite.total_tests, 24);
   assert.equal(suite.passed_tests, suite.total_tests);
   assert.equal(suite.gate_summary.phase_1_solana.ok, true);
   assert.equal(suite.gate_summary.phase_2_replay.ok, true);
   assert.equal(suite.gate_summary.phase_3_equities.ok, true);
+  assert.equal(suite.gate_summary.phase_3_equities.total, 4);
   db.db.close();
 });
 
@@ -694,3 +702,87 @@ test('Live monitoring refinement: separates WSOL and USDC PnL buckets and emits 
   assert.ok(codes.includes('DUPLICATE_SLOTS_SEEN'));
   assert.ok(codes.includes('HIGH_ROUNDTRIP_LOSS'));
 });
+
+test('Step 4: Phase 3 equities adapters (NYSE, NASDAQ, ASX) enforce sessions, halts, splits, FX, and T+2', () => {
+  // 1. NYSE LULD halt blocks & 2:1 split halves prices cleanly
+  const halt = simulateEquitiesOrder({ ...EQUITY_FIXTURE_PRESETS.NYSE, trading_state: 'LULD_HALT' });
+  assert.equal(halt.status, 'BLOCKED_HALT');
+
+  const split = simulateEquitiesOrder({
+    ...EQUITY_FIXTURE_PRESETS.NYSE,
+    split_ratio: { new_shares: 2, old_shares: 1 },
+    quantity: 160,
+  });
+  assert.equal(split.status, 'FILLED');
+  assert.equal(split.average_price, 106.26); // 212.52 / 2
+  assert.equal(split.notional_usd, 17001.6);
+
+  // 2. NASDAQ extended-hours blocked unless enabled; sequence gap resyncs cleanly
+  const afterBlocked = simulateEquitiesOrder({
+    ...EQUITY_FIXTURE_PRESETS.NASDAQ,
+    timestamp: 1781643600, // 2026-06-16 17:00 EDT
+    allow_extended_hours: false,
+  });
+  assert.equal(afterBlocked.status, 'BLOCKED_SESSION');
+  assert.equal(afterBlocked.session.session, 'AFTER_HOURS');
+
+  const afterAllowed = simulateEquitiesOrder({
+    ...EQUITY_FIXTURE_PRESETS.NASDAQ,
+    timestamp: 1781643600,
+    allow_extended_hours: true,
+  });
+  assert.equal(afterAllowed.status, 'PARTIAL');
+  assert.equal(afterAllowed.sequence_status, 'RESYNCED_FROM_SNAPSHOT');
+  assert.equal(afterAllowed.filled, 100);
+
+  // 3. ASX Sydney session, AUD->USD FX timestamp, weekend-skipping T+2
+  const asx = simulateEquitiesOrder(EQUITY_FIXTURE_PRESETS.ASX);
+  assert.equal(asx.status, 'FILLED');
+  assert.equal(asx.currency, 'AUD');
+  assert.equal(asx.settlement_date, '2026-06-23'); // Fri 2026-06-19 -> Tue 2026-06-23
+  assert.equal(asx.fx_timestamp, EQUITY_FIXTURE_PRESETS.ASX.fx_aud_to_usd?.observed_at);
+  assert.ok(asx.notional_usd !== null && asx.notional_usd > 0);
+
+  // 4. Weekend & holiday checks
+  assert.equal(checkMarketSession('NYSE', 1781965800).session, 'MARKET_CLOSED'); // Saturday
+  assert.equal(computeTPlus2SettlementDate('2026-12-24', 'NYSE'), '2026-12-29'); // Skips Dec 25 holiday + weekend!
+});
+
+test('Step 5: CLMM tick-array adapter crosses ranges, isolates out-of-range fees, and blocks zero-liquidity gaps', () => {
+  const cross = runClmmScenario('cross_two_ranges', 30);
+  assert.equal(cross.status, 'FILLED');
+  assert.equal(cross.ranges_crossed, 2);
+  assert.equal(cross.traces[0].crossed, true);
+  assert.equal(cross.traces[1].crossed, true);
+  assert.equal(cross.traces[2].crossed, false);
+  assert.equal(cross.traces[2].fee_growth_delta_raw, '0');
+  assert.ok(BigInt(cross.amount_out_raw) > 0n);
+
+  const feeIso = runClmmScenario('out_of_range_fee', 30);
+  assert.equal(feeIso.out_of_range_fee_accrued_raw, '0');
+  assert.ok(BigInt(feeIso.traces[1].fee_growth_delta_raw) > 0n);
+  assert.equal(feeIso.traces[0].fee_growth_delta_raw, '0');
+  assert.equal(feeIso.traces[2].fee_growth_delta_raw, '0');
+
+  const gap = runClmmScenario('zero_liquidity_gap_exit', 30);
+  assert.equal(gap.status, 'PARTIAL_GAP_EXIT');
+  assert.equal(gap.zero_liquidity_gaps_hit, 1);
+  assert.equal(gap.invented_exit_cash_raw, '0');
+  assert.ok(BigInt(gap.amount_in_unfilled_raw) > 0n);
+
+  // Overlapping ranges must be rejected
+  assert.throws(() =>
+    simulateClmmSwap({
+      ranges: [
+        { id: 'A', tick_lower: 0, tick_upper: 100, sqrt_price_lower: 1_000_000_000n, sqrt_price_upper: 1_200_000_000n, liquidity: 10n, fee_growth_quote_before: 0n, fee_growth_token_before: 0n },
+        { id: 'B', tick_lower: 50, tick_upper: 150, sqrt_price_lower: 1_100_000_000n, sqrt_price_upper: 1_300_000_000n, liquidity: 10n, fee_growth_quote_before: 0n, fee_growth_token_before: 0n },
+      ],
+      start_sqrt_price: 1_050_000_000n,
+      direction: 'BUY_TOKEN_WITH_QUOTE',
+      amount_in: 100n,
+      fee_bps: 30,
+    })
+  );
+});
+
+

@@ -6,6 +6,8 @@ import {
   runRoundtripLab,
   runRouteCartographer,
 } from './agents';
+import { runClmmScenario } from './clmmAdapter';
+import { EQUITY_FIXTURE_PRESETS, simulateEquitiesOrder } from './equitiesAdapter';
 import { deterministicHash, requireRawUint, simulateBuy, simulateSell } from './math';
 import { walkOrderBook } from './multiMarket';
 import { DEFAULT_POLICY, validatePolicy } from './policy';
@@ -885,6 +887,113 @@ export function runFixtureSuite(
     expected: 'crossed book rejected; valid descending bids + partial fill 3/4',
     actual: `crossedRejected=${crossedRejected}; status=${partialFill.status}; filled=${partialFill.filled}`,
     evidence: partialFill as unknown as Record<string, unknown>,
+  });
+
+  // 19. Phase 3 NYSE: LULD halt blocks + 2:1 split adjusts prices & quantities cleanly
+  const nyseHalt = simulateEquitiesOrder({ ...EQUITY_FIXTURE_PRESETS.NYSE, trading_state: 'LULD_HALT' });
+  const nyseSplit = simulateEquitiesOrder({
+    ...EQUITY_FIXTURE_PRESETS.NYSE,
+    split_ratio: { new_shares: 2, old_shares: 1 },
+    quantity: 160,
+  });
+  results.push({
+    id: 'FX-19',
+    title: 'NYSE LULD Halt & 2:1 Split Adjustment',
+    category: 'Adapters (Equities)',
+    gate: 'PHASE_3_EQUITIES',
+    critical: false,
+    passed: nyseHalt.status === 'BLOCKED_HALT' && nyseSplit.status === 'FILLED' && nyseSplit.split_applied === '2-for-1',
+    expected: 'LULD_HALT blocked; 2-for-1 split halves ask price and fills 160 shares',
+    actual: `halt=${nyseHalt.status}; split=${nyseSplit.status} avg=${nyseSplit.average_price}`,
+    evidence: { halt_reason: nyseHalt.reason, split_avg: nyseSplit.average_price, notional_usd: nyseSplit.notional_usd },
+  });
+
+  // 20. Phase 3 NASDAQ: extended-hours gate + sequence-gap snapshot resync + partial fill
+  const nasdaqAfter = simulateEquitiesOrder({
+    ...EQUITY_FIXTURE_PRESETS.NASDAQ,
+    timestamp: 1781643600, // 17:00 EDT after-hours
+    allow_extended_hours: false,
+  });
+  const nasdaqResync = simulateEquitiesOrder(EQUITY_FIXTURE_PRESETS.NASDAQ);
+  results.push({
+    id: 'FX-20',
+    title: 'NASDAQ Session Gate, Gap Resync & Partial Fill',
+    category: 'Adapters (Equities)',
+    gate: 'PHASE_3_EQUITIES',
+    critical: false,
+    passed:
+      nasdaqAfter.status === 'BLOCKED_SESSION' &&
+      nasdaqResync.sequence_status === 'RESYNCED_FROM_SNAPSHOT' &&
+      nasdaqResync.status === 'PARTIAL' &&
+      nasdaqResync.filled === 100,
+    expected: 'after-hours blocked; seq gap resynced; partial fill 100/150',
+    actual: `after=${nasdaqAfter.status}; resync=${nasdaqResync.sequence_status}; fill=${nasdaqResync.filled}/${nasdaqResync.requested}`,
+    evidence: { spread_bps: nasdaqResync.spread_bps, slippage_bps: nasdaqResync.slippage_vs_mid_bps },
+  });
+
+  // 21. Phase 3 ASX: Sydney session + AUD->USD FX timestamp + T+2 skips weekend
+  const asxRes = simulateEquitiesOrder(EQUITY_FIXTURE_PRESETS.ASX);
+  results.push({
+    id: 'FX-21',
+    title: 'ASX Sydney Hours, AUD FX & T+2 Settlement',
+    category: 'Adapters (Equities)',
+    gate: 'PHASE_3_EQUITIES',
+    critical: false,
+    passed:
+      asxRes.status === 'FILLED' &&
+      asxRes.currency === 'AUD' &&
+      asxRes.notional_usd !== null &&
+      asxRes.fx_timestamp === EQUITY_FIXTURE_PRESETS.ASX.fx_aud_to_usd?.observed_at &&
+      asxRes.settlement_date === '2026-06-23', // Friday 2026-06-19 + T+2 skips Sat/Sun -> Tue 2026-06-23
+    expected: 'ASX regular open filled, AUD→USD timestamped, Fri trade settles Tue 2026-06-23 (T+2)',
+    actual: `status=${asxRes.status}; usd=${asxRes.notional_usd}; settle=${asxRes.settlement_date}`,
+    evidence: { notional_local: asxRes.notional_local, notional_usd: asxRes.notional_usd, settlement_date: asxRes.settlement_date },
+  });
+
+  // 22. CLMM tick-array crossing math
+  const clmmCross = runClmmScenario('cross_two_ranges', 30);
+  results.push({
+    id: 'FX-22',
+    title: 'CLMM Tick-Array Crossing Math',
+    category: 'Adapters (CLMM)',
+    gate: 'PHASE_1_SOLANA',
+    critical: false,
+    passed: clmmCross.status === 'FILLED' && clmmCross.ranges_crossed === 2 && BigInt(clmmCross.amount_out_raw) > 0n,
+    expected: 'swap crosses R1 into R2 cleanly, skips unreached R3',
+    actual: `status=${clmmCross.status}; ranges=${clmmCross.ranges_crossed}; out=${clmmCross.amount_out_raw}`,
+    evidence: { total_fee_raw: clmmCross.total_fee_raw, end_sqrt_price: clmmCross.end_sqrt_price },
+  });
+
+  // 23. CLMM out-of-range fee growth reconciliation
+  const clmmFee = runClmmScenario('out_of_range_fee', 30);
+  results.push({
+    id: 'FX-23',
+    title: 'CLMM Out-of-Range Fee Growth Isolation',
+    category: 'Adapters (CLMM)',
+    gate: 'PHASE_1_SOLANA',
+    critical: false,
+    passed: clmmFee.status === 'FILLED' && clmmFee.out_of_range_fee_accrued_raw === '0' && BigInt(clmmFee.total_fee_raw) > 0n,
+    expected: 'dormant out-of-range ticks accrue exactly 0 fee growth',
+    actual: `active_fee=${clmmFee.total_fee_raw}; out_of_range_fee=${clmmFee.out_of_range_fee_accrued_raw}`,
+    evidence: { traces: clmmFee.traces.map((t) => ({ id: t.id, delta: t.fee_growth_delta_raw })) },
+  });
+
+  // 24. CLMM zero-liquidity gap exit protection
+  const clmmGap = runClmmScenario('zero_liquidity_gap_exit', 30);
+  results.push({
+    id: 'FX-24',
+    title: 'CLMM Zero-Liquidity Gap Exit Trap',
+    category: 'Adapters (CLMM)',
+    gate: 'PHASE_1_SOLANA',
+    critical: false,
+    passed:
+      clmmGap.status === 'PARTIAL_GAP_EXIT' &&
+      clmmGap.zero_liquidity_gaps_hit === 1 &&
+      clmmGap.invented_exit_cash_raw === '0' &&
+      BigInt(clmmGap.amount_in_unfilled_raw) > 0n,
+    expected: 'sell stops before empty tick gap; zero cash invented',
+    actual: `status=${clmmGap.status}; gaps=${clmmGap.zero_liquidity_gaps_hit}; unfilled=${clmmGap.amount_in_unfilled_raw}`,
+    evidence: { invented_exit_cash_raw: clmmGap.invented_exit_cash_raw, amount_out_raw: clmmGap.amount_out_raw },
   });
 
   const summarizeGate = (gate: FixtureCheckResult['gate']) => {

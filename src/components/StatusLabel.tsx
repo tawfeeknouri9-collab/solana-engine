@@ -56,6 +56,20 @@ const TONE_MAP: Record<string, string> = {
   ALREADY_MIGRATED_NOOP: 'text-[#B45309] bg-[#FFFBEB] border-[#FDE68A]',
   UNRESOLVED_MIGRATION: 'text-[#9A3412] bg-[#FFF7ED] border-[#FED7AA]',
   NOT_A_MIGRATION: 'text-[#64748B] bg-[#F8FAFC] border-[#CBD5E1]',
+  FIXTURE_TESTED: 'text-[#1D4ED8] bg-[#EFF6FF] border-[#BFDBFE]',
+  FILLED: 'text-[#15803D] bg-[#F0FDF4] border-[#BBF7D0]',
+  PARTIAL: 'text-[#B45309] bg-[#FFFBEB] border-[#FDE68A]',
+  UNFILLED: 'text-[#64748B] bg-[#F8FAFC] border-[#CBD5E1]',
+  BLOCKED_SESSION: 'text-[#B45309] bg-[#FFFBEB] border-[#FDE68A]',
+  BLOCKED_HALT: 'text-[#B91C1C] bg-[#FEF2F2] border-[#FECACA]',
+  BLOCKED_SEQUENCE: 'text-[#B91C1C] bg-[#FEF2F2] border-[#FECACA]',
+  BLOCKED_INVALID_BOOK: 'text-[#B91C1C] bg-[#FEF2F2] border-[#FECACA]',
+  REGULAR_OPEN: 'text-[#15803D] bg-[#F0FDF4] border-[#BBF7D0]',
+  PRE_MARKET: 'text-[#B45309] bg-[#FFFBEB] border-[#FDE68A]',
+  AFTER_HOURS: 'text-[#B45309] bg-[#FFFBEB] border-[#FDE68A]',
+  MARKET_CLOSED: 'text-[#64748B] bg-[#F8FAFC] border-[#CBD5E1]',
+  PARTIAL_GAP_EXIT: 'text-[#B45309] bg-[#FFFBEB] border-[#FDE68A]',
+  EXIT_BLOCKED_GAP: 'text-[#B91C1C] bg-[#FEF2F2] border-[#FECACA]',
 };
 
 export function StatusLabel({ state }: { state: string }) {
