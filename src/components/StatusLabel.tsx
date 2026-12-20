@@ -33,7 +33,9 @@ const TONE_MAP: Record<string, string> = {
   DEGRADED: 'text-[#B45309] bg-[#FFFBEB] border-[#FDE68A]',
   OPEN: 'text-[#1D4ED8] bg-[#EFF6FF] border-[#BFDBFE]',
   COUNTED: 'text-[#1D4ED8] bg-[#EFF6FF] border-[#BFDBFE]',
+  DUPLICATE_SLOT: 'text-[#B45309] bg-[#FFFBEB] border-[#FDE68A]',
   GAP_RESET: 'text-[#B91C1C] bg-[#FEF2F2] border-[#FECACA]',
+  DROP_RESET: 'text-[#B91C1C] bg-[#FEF2F2] border-[#FECACA]',
 
   // Blocked / Failed / Invalidated
   BLOCKED: 'text-[#B91C1C] bg-[#FEF2F2] border-[#FECACA]',
@@ -50,6 +52,10 @@ const TONE_MAP: Record<string, string> = {
   HALTED: 'text-[#B91C1C] bg-[#FEF2F2] border-[#FECACA]',
   RESET: 'text-[#B91C1C] bg-[#FEF2F2] border-[#FECACA]',
   SUSPENDED: 'text-[#B91C1C] bg-[#FEF2F2] border-[#FECACA]',
+  CONFIRMED_MIGRATION: 'text-[#15803D] bg-[#F0FDF4] border-[#BBF7D0]',
+  ALREADY_MIGRATED_NOOP: 'text-[#B45309] bg-[#FFFBEB] border-[#FDE68A]',
+  UNRESOLVED_MIGRATION: 'text-[#9A3412] bg-[#FFF7ED] border-[#FED7AA]',
+  NOT_A_MIGRATION: 'text-[#64748B] bg-[#F8FAFC] border-[#CBD5E1]',
 };
 
 export function StatusLabel({ state }: { state: string }) {

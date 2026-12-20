@@ -7,6 +7,15 @@ import { DEFAULT_POLICY, validatePolicy } from './policy';
 import { computeAttribution, enforceCausalOrdering, executeBlockRetraction } from './services';
 import { evaluateRiskGovernor } from './riskGovernor';
 import { SequenceGuard, validateInstrumentIdentity, walkOrderBook } from './multiMarket';
+import { evaluateLiveWatchSeries, formatRawAmount } from './liveWatcher';
+import {
+  decodeMigrationTransaction,
+  PUMP_FUN_PROGRAM,
+  PUMPSWAP_AMM_PROGRAM,
+  TOKEN_2022_PROGRAM_ID,
+  TOKEN_PROGRAM_ID,
+  WSOL_MINT,
+} from './migrationDecoder';
 import { EngineDatabase } from '../database/sqlite';
 
 test('FX-01: exact constant-product math (10000/100000, buy 100 -> 990 -> 99, loss 1)', () => {
@@ -325,3 +334,363 @@ test('V3.1: locked budget is separated from daily loss used; deterministic MEV h
   assert.equal(mevLab.threshold.includes('locked=100'), true);
 });
 
+test('Live Watcher: rejects duplicate slots, resets on 1.5x jitter gap, computes exact 9/6-dec round-trip', () => {
+  const base = {
+    quote_decimals: 9,
+    token_decimals: 6,
+    quote_mint: 'So11111111111111111111111111111111111111112',
+    base_mint: 'MintLive11111111111111111111111111111111111',
+    quote_vault: 'QVault1111111111111111111111111111111111111',
+    base_vault: 'BVault1111111111111111111111111111111111111',
+  };
+  const evalClean = evaluateLiveWatchSeries({
+    samples: [
+      { ...base, slot: 100, observed_at: 1000, quote_reserve_raw: '1000000000000', token_reserve_raw: '5000000000000' },
+      { ...base, slot: 100, observed_at: 1005, quote_reserve_raw: '1000000000000', token_reserve_raw: '5000000000000' }, // dup slot
+      { ...base, slot: 112, observed_at: 1010, quote_reserve_raw: '1005000000000', token_reserve_raw: '4975000000000' },
+      { ...base, slot: 124, observed_at: 1020, quote_reserve_raw: '1008000000000', token_reserve_raw: '4960000000000' },
+      { ...base, slot: 136, observed_at: 1030, quote_reserve_raw: '1010000000000', token_reserve_raw: '4950000000000' },
+    ],
+    ticketQuoteRaw: 500000000n, // 0.5 WSOL
+    feeBps: 25,
+    mevHaircutBps: 50,
+    sampleIntervalSeconds: 10,
+    stableSeconds: 30,
+  });
+  assert.equal(evalClean.dataset, 'OBSERVED');
+  assert.equal(evalClean.duplicate_slots, 1);
+  assert.equal(evalClean.distinct_slots, 4);
+  assert.equal(evalClean.required_max_gap_seconds, 15);
+  assert.equal(evalClean.depth_clock_passed, true);
+  assert.equal(evalClean.roundtrip?.status, 'FEASIBLE');
+  assert.equal(evalClean.roundtrip?.ticket_quote_display, '0.5');
+  assert.equal((evalClean.roundtrip?.roundtrip_loss_bps ?? 0) > 90, true);
+  assert.equal(formatRawAmount('1010000000000', 9), '1010');
+
+  const evalGap = evaluateLiveWatchSeries({
+    samples: [
+      { ...base, slot: 100, observed_at: 1000, quote_reserve_raw: '1000000000000', token_reserve_raw: '5000000000000' },
+      { ...base, slot: 150, observed_at: 1020, quote_reserve_raw: '1000000000000', token_reserve_raw: '5000000000000' }, // gap 20 > 15
+    ],
+    sampleIntervalSeconds: 10,
+    stableSeconds: 30,
+  });
+  assert.equal(evalGap.gap_resets, 1);
+  assert.equal(evalGap.depth_clock_passed, false);
+});
+
+test('Migration Decoder: confirms Pump.fun -> PumpSwap graduation, catches MigrateV2 no-op trap, and blocks unresolved/failed txs', () => {
+  // 1. Confirmed graduation shape modeled from live mainnet-beta slot 483823762
+  const realGrad = decodeMigrationTransaction(
+    {
+      slot: 483823762,
+      blockTime: 1797774514,
+      version: 0,
+      transaction: {
+        message: {
+          accountKeys: ['curveDrainAcct', 'baseVaultAcct', 'quoteVaultAcct'],
+          instructions: [{ programId: PUMP_FUN_PROGRAM }],
+        },
+      },
+      meta: {
+        err: null,
+        fee: 5000,
+        logMessages: [
+          'Program log: Instruction: Migrate',
+          'Program log: Instruction: TransferChecked',
+          'Program log: Instruction: CreatePool',
+          'Program log: Instruction: InitializeMint2',
+        ],
+        innerInstructions: [
+          { index: 0, instructions: [{ programId: PUMPSWAP_AMM_PROGRAM }, { programId: TOKEN_2022_PROGRAM_ID }, { programId: TOKEN_PROGRAM_ID }] },
+        ],
+        postTokenBalances: [
+          { accountIndex: 0, mint: 'GradMint111pump', owner: 'CurveAuth', uiTokenAmount: { decimals: 6, amount: '0' } },
+          { accountIndex: 1, mint: 'GradMint111pump', owner: 'PoolAuth', uiTokenAmount: { decimals: 6, amount: '206900000000000' } },
+          { accountIndex: 2, mint: WSOL_MINT, owner: 'PoolAuth', uiTokenAmount: { decimals: 9, amount: '238983830' } },
+        ],
+      },
+    },
+    'sig_grad_ok',
+    'mainnet-beta'
+  );
+  assert.equal(realGrad.verdict, 'CONFIRMED_MIGRATION');
+  assert.equal(realGrad.destination_amm, 'PUMPSWAP');
+  assert.equal(realGrad.curve_post_base_raw, '0');
+  assert.equal(realGrad.base_vault, 'baseVaultAcct');
+  assert.equal(realGrad.quote_vault, 'quoteVaultAcct');
+  assert.equal(realGrad.token_program, 'MIXED');
+  assert.equal(realGrad.warnings.includes('TOKEN_2022_PROGRAM_VERIFY_EXTENSIONS'), true);
+  assert.equal(realGrad.warnings.includes('LOW_INITIAL_QUOTE_LIQUIDITY'), true);
+
+  // 2. Real mainnet-beta trap: err=null MigrateV2 logging "Bonding curve already migrated"
+  const noop = decodeMigrationTransaction(
+    {
+      slot: 483823763,
+      meta: {
+        err: null,
+        logMessages: ['Program log: Instruction: MigrateV2', 'Program log: Bonding curve already migrated'],
+      },
+      transaction: { message: { instructions: [{ programId: PUMP_FUN_PROGRAM }] } },
+    },
+    'sig_noop',
+    'mainnet-beta'
+  );
+  assert.equal(noop.verdict, 'ALREADY_MIGRATED_NOOP');
+  assert.equal(noop.warnings.includes('DUPLICATE_MIGRATION_NOOP'), true);
+
+  // 3. Failed tx rejected
+  const failed = decodeMigrationTransaction({ slot: 1, meta: { err: { InstructionError: [0, 'Custom'] } } }, 'sig_fail');
+  assert.equal(failed.verdict, 'NOT_A_MIGRATION');
+
+  // 4. Migration log without verified destination AMM vault pair -> UNRESOLVED_MIGRATION
+  const unresolved = decodeMigrationTransaction(
+    {
+      slot: 2,
+      meta: { err: null, logMessages: ['Program log: Instruction: CreatePool'], postTokenBalances: [] },
+      transaction: { message: { instructions: [{ programId: PUMP_FUN_PROGRAM }] } },
+    },
+    'sig_unresolved'
+  );
+  assert.equal(unresolved.verdict, 'UNRESOLVED_MIGRATION');
+});
+
+test('Step 3: persistent OBSERVED ledger isolates from FIXTURE, enforces zero invented cash on EXIT_BLOCKED, and tracks attribution', () => {
+  const db = new EngineDatabase(':memory:');
+  const fixtureCountBefore = db.getPositions().length;
+
+  db.saveObservedMigration({
+    dataset: 'OBSERVED',
+    signature: 'sig_obs_mig_1',
+    network: 'mainnet-beta',
+    verdict: 'CONFIRMED_MIGRATION',
+    slot: 500,
+    block_time: 1797774600,
+    tx_version: 0,
+    fee_lamports: 5000,
+    curve_program: PUMP_FUN_PROGRAM,
+    destination_amm: 'PUMPSWAP',
+    destination_program: PUMPSWAP_AMM_PROGRAM,
+    destination_pool_authority: 'PoolAuth',
+    base_mint: 'MintObs',
+    quote_mint: WSOL_MINT,
+    base_vault: 'BV_OBS',
+    quote_vault: 'QV_OBS',
+    base_decimals: 6,
+    quote_decimals: 9,
+    base_reserve_raw: '206900000000000',
+    quote_reserve_raw: '50000000000',
+    curve_post_base_raw: '0',
+    token_program: 'SPL_TOKEN',
+    matched_logs: [],
+    warnings: [],
+    reason: 'Verified test graduation',
+  });
+
+  db.appendObservedSnapshot('mainnet-beta', {
+    slot: 501,
+    observed_at: 1000,
+    quote_reserve_raw: '50000000000',
+    token_reserve_raw: '206900000000000',
+    quote_decimals: 9,
+    token_decimals: 6,
+    quote_mint: WSOL_MINT,
+    base_mint: 'MintObs',
+    quote_vault: 'QV_OBS',
+    base_vault: 'BV_OBS',
+  });
+
+  // Closed immediate trade (simulated loss)
+  db.openObservedPaperTrade({
+    trade_id: 'tr_imm_1',
+    network: 'mainnet-beta',
+    quote_vault: 'QV_OBS',
+    base_vault: 'BV_OBS',
+    base_mint: 'MintObs',
+    quote_mint: WSOL_MINT,
+    quote_decimals: 9,
+    token_decimals: 6,
+    status: 'OPEN',
+    entry_slot: 501,
+    entry_at: 1000,
+    entry_quote_raw: '500000000',
+    entry_tokens_raw: '2000000000',
+    entry_fee_bps: 25,
+    depth_clock_passed_at_entry: false,
+    note: 'Immediate',
+  });
+  db.closeObservedPaperTrade({
+    trade_id: 'tr_imm_1',
+    status: 'CLOSED',
+    exit_slot: 505,
+    exit_at: 1010,
+    exit_proceeds_raw: '495000000',
+    mev_haircut_raw: '2500000',
+    realized_pnl_raw: '-5000000',
+    note: 'Closed',
+  });
+
+  // Gated trade trapped in EXIT_BLOCKED (zero cash invented)
+  db.openObservedPaperTrade({
+    trade_id: 'tr_gate_blk',
+    network: 'mainnet-beta',
+    quote_vault: 'QV_OBS',
+    base_vault: 'BV_OBS',
+    base_mint: 'MintObs',
+    quote_mint: WSOL_MINT,
+    quote_decimals: 9,
+    token_decimals: 6,
+    status: 'OPEN',
+    entry_slot: 510,
+    entry_at: 1030,
+    entry_quote_raw: '500000000',
+    entry_tokens_raw: '2000000000',
+    entry_fee_bps: 25,
+    depth_clock_passed_at_entry: true,
+    note: 'Gated',
+  });
+  db.closeObservedPaperTrade({
+    trade_id: 'tr_gate_blk',
+    status: 'EXIT_BLOCKED',
+    exit_slot: 520,
+    exit_at: 1040,
+    exit_proceeds_raw: null,
+    mev_haircut_raw: null,
+    realized_pnl_raw: null,
+    note: 'EXIT_BLOCKED',
+  });
+
+  const attr = db.getObservedAttribution();
+  assert.equal(attr.confirmed_migrations, 1);
+  assert.equal(attr.snapshots_saved, 1);
+  assert.equal(attr.closed_trades, 1);
+  assert.equal(attr.exit_blocked_trades, 1);
+  assert.equal(attr.immediate_trades.closed, 1);
+  assert.equal(attr.gated_trades.open_or_blocked, 1);
+  assert.equal(attr.closed_realized_pnl_raw, '-5000000');
+  assert.equal(attr.invented_exit_cash_raw, '0');
+
+  // Resetting FIXTURE must NOT erase OBSERVED records
+  db.resetFixtureDatabase();
+  assert.equal(db.getPositions().length, fixtureCountBefore);
+  assert.equal(db.getObservedAttribution().migrations_saved, 1);
+  assert.equal(db.getObservedAttribution().total_trades, 2);
+  db.db.close();
+});
+
+test('Live monitoring refinement: separates WSOL and USDC PnL buckets and emits risk alerts', () => {
+  const USDC_MINT = 'EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v';
+  const db = new EngineDatabase(':memory:');
+
+  // Closed WSOL trade (9 dec)
+  db.openObservedPaperTrade({
+    trade_id: 'tr_wsol',
+    network: 'mainnet-beta',
+    quote_vault: 'QV_W',
+    base_vault: 'BV_W',
+    base_mint: 'MintW',
+    quote_mint: WSOL_MINT,
+    quote_decimals: 9,
+    token_decimals: 6,
+    status: 'OPEN',
+    entry_slot: 600,
+    entry_at: 2000,
+    entry_quote_raw: '100000000',
+    entry_tokens_raw: '5000000',
+    entry_fee_bps: 25,
+    depth_clock_passed_at_entry: true,
+    note: 'WSOL trade',
+  });
+  db.closeObservedPaperTrade({
+    trade_id: 'tr_wsol',
+    status: 'CLOSED',
+    exit_slot: 605,
+    exit_at: 2010,
+    exit_proceeds_raw: '99000000',
+    mev_haircut_raw: '495000',
+    realized_pnl_raw: '-1000000',
+    note: 'Closed WSOL',
+  });
+
+  // Closed USDC trade (6 dec)
+  db.openObservedPaperTrade({
+    trade_id: 'tr_usdc',
+    network: 'mainnet-beta',
+    quote_vault: 'QV_U',
+    base_vault: 'BV_U',
+    base_mint: 'MintU',
+    quote_mint: USDC_MINT,
+    quote_decimals: 6,
+    token_decimals: 6,
+    status: 'OPEN',
+    entry_slot: 610,
+    entry_at: 2020,
+    entry_quote_raw: '50000',
+    entry_tokens_raw: '100000',
+    entry_fee_bps: 25,
+    depth_clock_passed_at_entry: false,
+    note: 'USDC trade',
+  });
+  db.closeObservedPaperTrade({
+    trade_id: 'tr_usdc',
+    status: 'CLOSED',
+    exit_slot: 615,
+    exit_at: 2030,
+    exit_proceeds_raw: '49400',
+    mev_haircut_raw: '248',
+    realized_pnl_raw: '-600',
+    note: 'Closed USDC',
+  });
+
+  const attr = db.getObservedAttribution();
+  assert.equal(attr.mixed_quote_currencies, true);
+  assert.equal(attr.closed_realized_pnl_raw, 'MIXED');
+  assert.equal(attr.pnl_by_quote.length, 2);
+  const wsolBucket = attr.pnl_by_quote.find((b) => b.quote_symbol === 'WSOL');
+  const usdcBucket = attr.pnl_by_quote.find((b) => b.quote_symbol === 'USDC');
+  assert.ok(wsolBucket && usdcBucket);
+  assert.equal(wsolBucket.net_pnl_raw, '-1000000');
+  assert.equal(wsolBucket.gated_closed, 1);
+  assert.equal(usdcBucket.net_pnl_raw, '-600');
+  assert.equal(usdcBucket.immediate_closed, 1);
+  db.db.close();
+
+  // Verify live watch alerts on low-liquidity WSOL pool with duplicate slot & high round-trip loss
+  const ev = evaluateLiveWatchSeries({
+    samples: [
+      {
+        slot: 700,
+        observed_at: 1000,
+        quote_reserve_raw: '2000000000', // 2 WSOL (< 10 WSOL -> LOW_LIQUIDITY)
+        token_reserve_raw: '1000000000',
+        quote_decimals: 9,
+        token_decimals: 6,
+        quote_mint: WSOL_MINT,
+        base_mint: 'MintLow',
+        quote_vault: 'QVL',
+        base_vault: 'BVL',
+      },
+      {
+        slot: 700, // duplicate slot
+        observed_at: 1005,
+        quote_reserve_raw: '2000000000',
+        token_reserve_raw: '1000000000',
+        quote_decimals: 9,
+        token_decimals: 6,
+        quote_mint: WSOL_MINT,
+        base_mint: 'MintLow',
+        quote_vault: 'QVL',
+        base_vault: 'BVL',
+      },
+    ],
+    ticketQuoteRaw: 500000000n, // 0.5 WSOL ticket
+    feeBps: 150, // 1.50% per leg
+    mevHaircutBps: 100, // +1.0% MEV haircut -> >300 bps total round-trip loss
+  });
+  assert.equal(ev.quote_symbol, 'WSOL');
+  assert.ok(ev.roundtrip && ev.roundtrip.roundtrip_loss_bps >= 300);
+  const codes = ev.alerts.map((a) => a.code);
+  assert.ok(codes.includes('LOW_LIQUIDITY'));
+  assert.ok(codes.includes('DUPLICATE_SLOTS_SEEN'));
+  assert.ok(codes.includes('HIGH_ROUNDTRIP_LOSS'));
+});

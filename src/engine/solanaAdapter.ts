@@ -3,6 +3,13 @@
  * Resolves a public migration signature or mint account via standard JSON-RPC.
  */
 
+import {
+  decodeMigrationTransaction,
+  PUMP_MIGRATION_AUTH,
+  type DecodedMigrationResult,
+  type ParsedSolanaTx,
+} from './migrationDecoder';
+
 export interface SolanaInspectRequest {
   network: 'mainnet-beta' | 'devnet';
   input: string; // Mint address OR migration transaction signature
@@ -225,6 +232,8 @@ export interface DiscoveredLiveTarget {
   quote_decimals: number | null;
   fee_lamports: number | null;
   vault_owner: string | null;
+  base_vault: string | null;
+  quote_vault: string | null;
   base_reserve_raw: string | null;
   quote_reserve_raw: string | null;
   note: string;
@@ -255,6 +264,8 @@ export async function discoverRecentCpmmTarget(
       quote_decimals: null,
       fee_lamports: null,
       vault_owner: null,
+      base_vault: null,
+      quote_vault: null,
       base_reserve_raw: null,
       quote_reserve_raw: null,
       note: 'Rejected unsafe RPC URL.',
@@ -266,66 +277,105 @@ export async function discoverRecentCpmmTarget(
     const sigs = await rpcCall<Array<{ signature: string; slot: number; blockTime?: number | null; err: unknown }>>(
       endpoint,
       'getSignaturesForAddress',
-      [RAYDIUM_CPMM_PROGRAM, { limit: 10, commitment: 'confirmed' }]
+      [RAYDIUM_CPMM_PROGRAM, { limit: 15, commitment: 'confirmed' }]
     );
-    const okSig = sigs.find((s) => !s.err);
-    if (!okSig) {
+    const candidates = sigs.filter((s) => !s.err).slice(0, 6);
+    if (candidates.length === 0) {
       throw new Error('No confirmed non-error CPMM transactions returned.');
     }
-    const tx = await rpcCall<{
+
+    type TxBalance = {
+      accountIndex?: number;
+      mint?: string;
+      owner?: string;
+      uiTokenAmount?: { decimals?: number; amount?: string };
+    };
+    type TxResp = {
       slot?: number;
       blockTime?: number | null;
       version?: number | string;
+      transaction?: { message?: { accountKeys?: Array<{ pubkey?: string } | string> } };
       meta?: {
         fee?: number;
-        postTokenBalances?: Array<{ mint?: string; owner?: string; uiTokenAmount?: { decimals?: number; amount?: string } }>;
+        postTokenBalances?: TxBalance[];
+        loadedAddresses?: { writable?: string[]; readonly?: string[] };
       };
-    } | null>(endpoint, 'getTransaction', [
-      okSig.signature,
-      { encoding: 'jsonParsed', maxSupportedTransactionVersion: 1, commitment: 'confirmed' },
-    ]);
+    } | null;
 
-    const balances = tx?.meta?.postTokenBalances ?? [];
-    // Find vault authority owning both quote and base token balances in this CPMM tx
-    const byOwner = new Map<string, typeof balances>();
-    for (const b of balances) {
-      if (!b.owner || !b.mint) continue;
-      const list = byOwner.get(b.owner) ?? [];
-      list.push(b);
-      byOwner.set(b.owner, list);
-    }
-    let vaultOwner: string | null = null;
-    let pair = balances;
-    for (const [owner, list] of byOwner.entries()) {
-      const uniqueMints = new Set(list.map((x) => x.mint));
-      if (uniqueMints.size >= 2) {
-        vaultOwner = owner;
-        pair = list;
-        break;
+    let best: {
+      sig: { signature: string; slot: number; blockTime?: number | null };
+      tx: NonNullable<TxResp>;
+      vaultOwner: string;
+      baseBal: TxBalance;
+      quoteBal: TxBalance;
+      keys: string[];
+    } | null = null;
+
+    for (const okSig of candidates) {
+      const tx = await rpcCall<TxResp>(endpoint, 'getTransaction', [
+        okSig.signature,
+        { encoding: 'jsonParsed', maxSupportedTransactionVersion: 1, commitment: 'confirmed' },
+      ]);
+      if (!tx) continue;
+      const staticKeys = (tx.transaction?.message?.accountKeys ?? []).map((k) => (typeof k === 'string' ? k : k.pubkey ?? ''));
+      const keys = [
+        ...staticKeys,
+        ...(tx.meta?.loadedAddresses?.writable ?? []),
+        ...(tx.meta?.loadedAddresses?.readonly ?? []),
+      ];
+      const balances = tx.meta?.postTokenBalances ?? [];
+      const byOwner = new Map<string, TxBalance[]>();
+      for (const b of balances) {
+        if (!b.owner || !b.mint) continue;
+        const list = byOwner.get(b.owner) ?? [];
+        list.push(b);
+        byOwner.set(b.owner, list);
       }
+      for (const [owner, list] of byOwner.entries()) {
+        const uniqueMints = new Set(list.map((x) => x.mint));
+        if (uniqueMints.size < 2) continue;
+        const quoteBal = list.find((b) => b.mint === WSOL_MINT) ?? list[1];
+        const baseBal = list.find((b) => b.mint && b.mint !== quoteBal?.mint) ?? list[0];
+        if (!quoteBal || !baseBal) continue;
+        const qAmt = BigInt(quoteBal.uiTokenAmount?.amount ?? '0');
+        const bAmt = BigInt(baseBal.uiTokenAmount?.amount ?? '0');
+        const qAddr = typeof quoteBal.accountIndex === 'number' ? keys[quoteBal.accountIndex] ?? null : null;
+        const bAddr = typeof baseBal.accountIndex === 'number' ? keys[baseBal.accountIndex] ?? null : null;
+        if (qAmt > 0n && bAmt > 0n && qAddr && bAddr) {
+          best = { sig: okSig, tx, vaultOwner: owner, baseBal, quoteBal, keys };
+          break;
+        }
+      }
+      if (best) break;
     }
 
-    const quoteBal = pair.find((b) => b.mint === WSOL_MINT) ?? pair[1] ?? null;
-    const baseBal = pair.find((b) => b.mint && b.mint !== quoteBal?.mint) ?? pair[0] ?? null;
+    if (!best) {
+      throw new Error('Could not find a recent CPMM transaction with two funded vault accounts.');
+    }
+
+    const baseVault = typeof best.baseBal.accountIndex === 'number' ? best.keys[best.baseBal.accountIndex] ?? null : null;
+    const quoteVault = typeof best.quoteBal.accountIndex === 'number' ? best.keys[best.quoteBal.accountIndex] ?? null : null;
 
     return {
       ok: true,
       network,
       program: RAYDIUM_CPMM_PROGRAM,
       endpoint_used: endpoint,
-      signature: okSig.signature,
-      slot: tx?.slot ?? okSig.slot,
-      block_time: tx?.blockTime ?? okSig.blockTime ?? null,
-      tx_version: tx?.version ?? 'legacy',
-      base_mint: baseBal?.mint ?? null,
-      quote_mint: quoteBal?.mint ?? null,
-      base_decimals: baseBal?.uiTokenAmount?.decimals ?? null,
-      quote_decimals: quoteBal?.uiTokenAmount?.decimals ?? null,
-      fee_lamports: tx?.meta?.fee ?? null,
-      vault_owner: vaultOwner,
-      base_reserve_raw: baseBal?.uiTokenAmount?.amount ?? null,
-      quote_reserve_raw: quoteBal?.uiTokenAmount?.amount ?? null,
-      note: 'OBSERVED live Raydium CPMM transaction (read-only). This is a live pool interaction, not yet a verified bonding-curve migration replay.',
+      signature: best.sig.signature,
+      slot: best.tx.slot ?? best.sig.slot,
+      block_time: best.tx.blockTime ?? best.sig.blockTime ?? null,
+      tx_version: best.tx.version ?? 'legacy',
+      base_mint: best.baseBal.mint ?? null,
+      quote_mint: best.quoteBal.mint ?? null,
+      base_decimals: best.baseBal.uiTokenAmount?.decimals ?? null,
+      quote_decimals: best.quoteBal.uiTokenAmount?.decimals ?? null,
+      fee_lamports: best.tx.meta?.fee ?? null,
+      vault_owner: best.vaultOwner,
+      base_vault: baseVault,
+      quote_vault: quoteVault,
+      base_reserve_raw: best.baseBal.uiTokenAmount?.amount ?? null,
+      quote_reserve_raw: best.quoteBal.uiTokenAmount?.amount ?? null,
+      note: 'OBSERVED live Raydium CPMM pool & vault pair (read-only). Not yet a bonding-curve migration replay.',
     };
   } catch (err) {
     return {
@@ -343,10 +393,210 @@ export async function discoverRecentCpmmTarget(
       quote_decimals: null,
       fee_lamports: null,
       vault_owner: null,
+      base_vault: null,
+      quote_vault: null,
       base_reserve_raw: null,
       quote_reserve_raw: null,
       note: 'Read-only RPC discovery failed; fixture mode remains active and isolated.',
       error: err instanceof Error ? err.message : 'Discovery failed',
     };
+  }
+}
+
+export interface LiveVaultPollResult {
+  ok: boolean;
+  network: 'mainnet-beta' | 'devnet';
+  endpoint_used: string;
+  slot: number | null;
+  observed_at: number;
+  quote_vault: string;
+  base_vault: string;
+  quote_mint: string | null;
+  base_mint: string | null;
+  quote_decimals: number | null;
+  base_decimals: number | null;
+  quote_reserve_raw: string | null;
+  token_reserve_raw: string | null;
+  error?: string;
+}
+
+/**
+ * Fetches both pool vault SPL token accounts in a single batched getMultipleAccounts call
+ * so reserves share one consistent RPC context slot.
+ */
+export async function pollLiveVaults(req: {
+  network?: 'mainnet-beta' | 'devnet';
+  quoteVault: string;
+  baseVault: string;
+  rpcUrl?: string;
+}): Promise<LiveVaultPollResult> {
+  const network = req.network === 'devnet' ? 'devnet' : 'mainnet-beta';
+  const endpoint = req.rpcUrl && req.rpcUrl.trim().length > 0 ? req.rpcUrl.trim() : DEFAULT_ENDPOINTS[network];
+  const nowSec = Math.floor(Date.now() / 1000);
+  const qv = req.quoteVault.trim();
+  const bv = req.baseVault.trim();
+
+  if (!BASE58_RE.test(qv) || !BASE58_RE.test(bv)) {
+    return {
+      ok: false,
+      network,
+      endpoint_used: 'none',
+      slot: null,
+      observed_at: nowSec,
+      quote_vault: qv,
+      base_vault: bv,
+      quote_mint: null,
+      base_mint: null,
+      quote_decimals: null,
+      base_decimals: null,
+      quote_reserve_raw: null,
+      token_reserve_raw: null,
+      error: 'Both quote_vault and base_vault must be valid base58 Solana addresses.',
+    };
+  }
+  if (!isSafeRpcUrl(endpoint)) {
+    return {
+      ok: false,
+      network,
+      endpoint_used: 'rejected',
+      slot: null,
+      observed_at: nowSec,
+      quote_vault: qv,
+      base_vault: bv,
+      quote_mint: null,
+      base_mint: null,
+      quote_decimals: null,
+      base_decimals: null,
+      quote_reserve_raw: null,
+      token_reserve_raw: null,
+      error: 'RPC URL must use https:// (or http://localhost).',
+    };
+  }
+
+  try {
+    type TokenAcctValue = {
+      data?: {
+        parsed?: {
+          info?: {
+            mint?: string;
+            tokenAmount?: { amount?: string; decimals?: number };
+          };
+        };
+      };
+    } | null;
+
+    const resp = await rpcCall<{ context?: { slot?: number }; value?: TokenAcctValue[] }>(
+      endpoint,
+      'getMultipleAccounts',
+      [[qv, bv], { encoding: 'jsonParsed', commitment: 'confirmed' }]
+    );
+
+    const slot = resp?.context?.slot ?? null;
+    const qInfo = resp?.value?.[0]?.data?.parsed?.info;
+    const bInfo = resp?.value?.[1]?.data?.parsed?.info;
+
+    if (!qInfo?.tokenAmount?.amount || !bInfo?.tokenAmount?.amount) {
+      throw new Error('One or both vault addresses are not initialized SPL token accounts on this network.');
+    }
+
+    return {
+      ok: true,
+      network,
+      endpoint_used: endpoint,
+      slot,
+      observed_at: nowSec,
+      quote_vault: qv,
+      base_vault: bv,
+      quote_mint: qInfo.mint ?? null,
+      base_mint: bInfo.mint ?? null,
+      quote_decimals: typeof qInfo.tokenAmount.decimals === 'number' ? qInfo.tokenAmount.decimals : null,
+      base_decimals: typeof bInfo.tokenAmount.decimals === 'number' ? bInfo.tokenAmount.decimals : null,
+      quote_reserve_raw: qInfo.tokenAmount.amount,
+      token_reserve_raw: bInfo.tokenAmount.amount,
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      network,
+      endpoint_used: endpoint,
+      slot: null,
+      observed_at: nowSec,
+      quote_vault: qv,
+      base_vault: bv,
+      quote_mint: null,
+      base_mint: null,
+      quote_decimals: null,
+      base_decimals: null,
+      quote_reserve_raw: null,
+      token_reserve_raw: null,
+      error: err instanceof Error ? err.message : 'Vault poll failed',
+    };
+  }
+}
+
+export async function fetchAndDecodeMigration(req: {
+  network?: 'mainnet-beta' | 'devnet';
+  signature: string;
+  rpcUrl?: string;
+}): Promise<{ ok: boolean; migration?: DecodedMigrationResult; error?: string }> {
+  const network = req.network === 'devnet' ? 'devnet' : 'mainnet-beta';
+  const clean = req.signature.trim();
+  if (!BASE58_RE.test(clean) || clean.length < 64) {
+    return { ok: false, error: 'Provide a valid base58 Solana transaction signature (64–90 chars).' };
+  }
+  const endpoint = req.rpcUrl && req.rpcUrl.trim().length > 0 ? req.rpcUrl.trim() : DEFAULT_ENDPOINTS[network];
+  if (!isSafeRpcUrl(endpoint)) {
+    return { ok: false, error: 'RPC URL must use https:// (or http://localhost).' };
+  }
+  try {
+    const tx = await rpcCall<ParsedSolanaTx | null>(endpoint, 'getTransaction', [
+      clean,
+      { encoding: 'jsonParsed', maxSupportedTransactionVersion: 1, commitment: 'confirmed' },
+    ]);
+    return { ok: true, migration: decodeMigrationTransaction(tx, clean, network) };
+  } catch (err) {
+    return { ok: false, error: err instanceof Error ? err.message : 'Migration RPC fetch failed' };
+  }
+}
+
+export async function discoverRecentMigration(req?: {
+  network?: 'mainnet-beta' | 'devnet';
+  rpcUrl?: string;
+}): Promise<{ ok: boolean; migration?: DecodedMigrationResult; skipped_noops: number; error?: string }> {
+  const network = req?.network === 'devnet' ? 'devnet' : 'mainnet-beta';
+  const endpoint = req?.rpcUrl && req.rpcUrl.trim().length > 0 ? req.rpcUrl.trim() : DEFAULT_ENDPOINTS[network];
+  if (!isSafeRpcUrl(endpoint)) {
+    return { ok: false, skipped_noops: 0, error: 'RPC URL must use https:// (or http://localhost).' };
+  }
+  try {
+    const sigs = await rpcCall<Array<{ signature: string; err: unknown }>>(
+      endpoint,
+      'getSignaturesForAddress',
+      [PUMP_MIGRATION_AUTH, { limit: 25, commitment: 'confirmed' }]
+    );
+    let skippedNoops = 0;
+    let firstFallback: DecodedMigrationResult | null = null;
+    for (const s of sigs.filter((x) => !x.err).slice(0, 12)) {
+      const tx = await rpcCall<ParsedSolanaTx | null>(endpoint, 'getTransaction', [
+        s.signature,
+        { encoding: 'jsonParsed', maxSupportedTransactionVersion: 1, commitment: 'confirmed' },
+      ]);
+      const decoded = decodeMigrationTransaction(tx, s.signature, network);
+      if (decoded.verdict === 'ALREADY_MIGRATED_NOOP') {
+        skippedNoops++;
+        if (!firstFallback) firstFallback = decoded;
+        continue;
+      }
+      if (decoded.verdict === 'CONFIRMED_MIGRATION') {
+        return { ok: true, migration: decoded, skipped_noops: skippedNoops };
+      }
+      if (!firstFallback) firstFallback = decoded;
+    }
+    if (firstFallback) {
+      return { ok: true, migration: firstFallback, skipped_noops: skippedNoops };
+    }
+    return { ok: false, skipped_noops: skippedNoops, error: 'No recent Pump.fun migration transactions found.' };
+  } catch (err) {
+    return { ok: false, skipped_noops: 0, error: err instanceof Error ? err.message : 'Migration discovery failed' };
   }
 }

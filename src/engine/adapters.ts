@@ -27,7 +27,7 @@ export const ADAPTER_REGISTRY: AdapterDescriptor[] = [
       'CPMM-v1: (quote_vault, token_vault, fee_bps, mint, quote_mint)',
       'Exact BigInt floor swap formula with retained fees',
     ],
-    notes: 'All 13 deterministic fixture invariants and stress cases pass.',
+    notes: 'All 18 deterministic V3.1 fixture checks pass across 3 gates.',
     tests_required: ['Verified via runFixtureSuite()'],
   },
   {
@@ -38,11 +38,12 @@ export const ADAPTER_REGISTRY: AdapterDescriptor[] = [
     status: 'READ_ONLY_RPC',
     supported_layouts: [
       'getSlot (confirmed/finalized)',
-      'getTransaction (jsonParsed, maxSupportedTransactionVersion: 0)',
-      'getAccountInfo (SPL Token mint decimals, mintAuthority, freezeAuthority)',
+      'getTransaction (jsonParsed, maxSupportedTransactionVersion: 1, ALT loadedAddresses)',
+      'getMultipleAccounts (batched live quote + base vault reserve polling)',
+      'Pump.fun → PumpSwap / Raydium CPMM migration decoder (catches MigrateV2 no-op trap)',
     ],
     notes: 'Strictly read-only. Never requests seeds, signs transactions, or submits swaps.',
-    tests_required: ['Live RPC smoke test with user-supplied migration signature'],
+    tests_required: ['Live RPC smoke test verified on mainnet-beta (persistent OBSERVED ledger)'],
   },
   {
     id: 'solana/clmm-tick-array',

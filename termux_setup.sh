@@ -32,9 +32,9 @@ fi
 
 node -e "import('node:sqlite').then(() => console.log('node:sqlite OK on Node ' + process.version)).catch((e) => { console.error(e); process.exit(1); })"
 
-# 3. Lightweight dependency install (skip audit/fund chatter on mobile)
+# 3. Lightweight dependency install (skip audit/fund chatter & esbuild peerOptional mismatch on npm 12+)
 echo "[2/5] Installing npm packages (lightweight mode)..."
-npm install --no-audit --no-fund
+npm install --legacy-peer-deps --no-audit --no-fund
 
 # 4. Build static production bundle (uses much less RAM & battery than Vite dev mode)
 echo "[3/5] Building production UI bundle..."

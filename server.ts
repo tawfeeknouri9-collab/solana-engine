@@ -24,7 +24,15 @@ import {
 import { validatePolicy } from './src/engine/policy';
 import { evaluateRiskGovernor } from './src/engine/riskGovernor';
 import { computeAttribution, evaluateDataQuality } from './src/engine/services';
-import { discoverRecentCpmmTarget, inspectSolanaReadOnly } from './src/engine/solanaAdapter';
+import { evaluateLiveWatchSeries, type LiveWatchSample } from './src/engine/liveWatcher';
+import { simulateBuy, simulateSell } from './src/engine/math';
+import {
+  discoverRecentCpmmTarget,
+  discoverRecentMigration,
+  fetchAndDecodeMigration,
+  inspectSolanaReadOnly,
+  pollLiveVaults,
+} from './src/engine/solanaAdapter';
 import type { ControlMode } from './src/engine/types';
 import { EngineDatabase } from './src/database/sqlite';
 
@@ -333,6 +341,286 @@ async function startServer() {
     const rpcUrl = typeof req.body?.rpcUrl === 'string' ? req.body.rpcUrl : undefined;
     const out = await discoverRecentCpmmTarget(network, rpcUrl);
     res.json(out);
+  });
+
+  function parseQuoteDisplayToRaw(display: unknown, decimals: number): bigint | undefined {
+    if (typeof display !== 'string' && typeof display !== 'number') return undefined;
+    const clean = String(display).trim();
+    if (!/^\d+(\.\d+)?$/.test(clean)) return undefined;
+    const [whole, frac = ''] = clean.split('.');
+    const padded = frac.padEnd(decimals, '0').slice(0, decimals);
+    return BigInt(whole) * 10n ** BigInt(decimals) + (padded.length > 0 ? BigInt(padded) : 0n);
+  }
+
+  app.post('/api/solana/watch/poll', async (req, res) => {
+    const network = req.body?.network === 'devnet' ? 'devnet' : 'mainnet-beta';
+    const quoteVault = String(req.body?.quoteVault || '').trim();
+    const baseVault = String(req.body?.baseVault || '').trim();
+    const rpcUrl = typeof req.body?.rpcUrl === 'string' ? req.body.rpcUrl : undefined;
+    const feeBps = Number.isInteger(req.body?.feeBps) && req.body.feeBps >= 0 && req.body.feeBps <= 1000 ? req.body.feeBps : 25;
+    const mevHaircutBps = Number.isInteger(req.body?.mevHaircutBps) && req.body.mevHaircutBps >= 0 && req.body.mevHaircutBps <= 2000 ? req.body.mevHaircutBps : 50;
+
+    const poll = await pollLiveVaults({ network, quoteVault, baseVault, rpcUrl });
+    if (!poll.ok || poll.slot === null || !poll.quote_reserve_raw || !poll.token_reserve_raw) {
+      res.status(400).json({ ok: false, error: poll.error ?? 'Vault poll failed', poll });
+      return;
+    }
+
+    const sample: LiveWatchSample = {
+      slot: poll.slot,
+      observed_at: poll.observed_at,
+      quote_reserve_raw: poll.quote_reserve_raw,
+      token_reserve_raw: poll.token_reserve_raw,
+      quote_decimals: poll.quote_decimals ?? 9,
+      token_decimals: poll.base_decimals ?? 6,
+      quote_mint: poll.quote_mint,
+      base_mint: poll.base_mint,
+      quote_vault: quoteVault,
+      base_vault: baseVault,
+    };
+    store.appendObservedSnapshot(network, sample);
+    const history = store.getObservedSnapshots(network, quoteVault, baseVault, 30);
+
+    const ticketQuoteRaw = parseQuoteDisplayToRaw(req.body?.ticketQuoteDisplay ?? '0.5', sample.quote_decimals);
+    const evaluation = evaluateLiveWatchSeries({
+      samples: history,
+      ticketQuoteRaw,
+      feeBps,
+      mevHaircutBps,
+      sampleIntervalSeconds: 10,
+      stableSeconds: 30,
+    });
+
+    res.json({ ok: true, poll, evaluation });
+  });
+
+  app.post('/api/solana/watch/history', (req, res) => {
+    const network = req.body?.network === 'devnet' ? 'devnet' : 'mainnet-beta';
+    const quoteVault = String(req.body?.quoteVault || '').trim();
+    const baseVault = String(req.body?.baseVault || '').trim();
+    const feeBps = Number.isInteger(req.body?.feeBps) && req.body.feeBps >= 0 && req.body.feeBps <= 1000 ? req.body.feeBps : 25;
+    const mevHaircutBps = Number.isInteger(req.body?.mevHaircutBps) && req.body.mevHaircutBps >= 0 && req.body.mevHaircutBps <= 2000 ? req.body.mevHaircutBps : 50;
+
+    if (!quoteVault || !baseVault) {
+      res.status(400).json({ ok: false, error: 'quoteVault and baseVault are required.' });
+      return;
+    }
+
+    const history = store.getObservedSnapshots(network, quoteVault, baseVault, 30);
+    if (history.length === 0) {
+      res.json({ ok: true, evaluation: null, snapshots: 0 });
+      return;
+    }
+    const qDec = history[history.length - 1].quote_decimals ?? 9;
+    const ticketQuoteRaw = parseQuoteDisplayToRaw(req.body?.ticketQuoteDisplay ?? '0.5', qDec);
+    const evaluation = evaluateLiveWatchSeries({
+      samples: history,
+      ticketQuoteRaw,
+      feeBps,
+      mevHaircutBps,
+      sampleIntervalSeconds: 10,
+      stableSeconds: 30,
+    });
+    res.json({ ok: true, evaluation, snapshots: history.length });
+  });
+
+  app.post('/api/solana/watch/reset', (req, res) => {
+    const network = req.body?.network === 'devnet' ? 'devnet' : 'mainnet-beta';
+    const quoteVault = String(req.body?.quoteVault || '').trim();
+    const baseVault = String(req.body?.baseVault || '').trim();
+    if (quoteVault && baseVault) {
+      store.clearObservedSnapshots(network, quoteVault, baseVault);
+    } else {
+      store.clearObservedSnapshots();
+    }
+    res.json({ ok: true });
+  });
+
+  app.post('/api/solana/migration/discover', async (req, res) => {
+    const network = req.body?.network === 'devnet' ? 'devnet' : 'mainnet-beta';
+    const rpcUrl = typeof req.body?.rpcUrl === 'string' ? req.body.rpcUrl : undefined;
+    const out = await discoverRecentMigration({ network, rpcUrl });
+    if (out.ok && out.migration) {
+      store.saveObservedMigration(out.migration);
+    }
+    res.json(out);
+  });
+
+  app.post('/api/solana/migration/decode', async (req, res) => {
+    const network = req.body?.network === 'devnet' ? 'devnet' : 'mainnet-beta';
+    const signature = String(req.body?.signature || '');
+    const rpcUrl = typeof req.body?.rpcUrl === 'string' ? req.body.rpcUrl : undefined;
+    const out = await fetchAndDecodeMigration({ network, signature, rpcUrl });
+    if (out.ok && out.migration) {
+      store.saveObservedMigration(out.migration);
+    }
+    res.status(out.ok ? 200 : 400).json(out);
+  });
+
+  // Persistent OBSERVED paper ledger & live attribution endpoints (strictly isolated from FIXTURE)
+  app.get('/api/observed/summary', (_req, res) => {
+    res.json({
+      migrations: store.getObservedMigrations(20),
+      trades: store.getObservedPaperTrades(30),
+      attribution: store.getObservedAttribution(),
+    });
+  });
+
+  app.post('/api/observed/trade/open', async (req, res) => {
+    if (!isLocalControlRequest(req)) {
+      res.status(403).json({ ok: false, error: 'Control endpoint rejected external origin.' });
+      return;
+    }
+    const network = req.body?.network === 'devnet' ? 'devnet' : 'mainnet-beta';
+    const quoteVault = String(req.body?.quoteVault || '').trim();
+    const baseVault = String(req.body?.baseVault || '').trim();
+    const rpcUrl = typeof req.body?.rpcUrl === 'string' ? req.body.rpcUrl : undefined;
+    const feeBps = Number.isInteger(req.body?.feeBps) && req.body.feeBps >= 0 && req.body.feeBps <= 1000 ? req.body.feeBps : 25;
+
+    const poll = await pollLiveVaults({ network, quoteVault, baseVault, rpcUrl });
+    if (!poll.ok || poll.slot === null || !poll.quote_reserve_raw || !poll.token_reserve_raw) {
+      res.status(400).json({ ok: false, error: poll.error ?? 'Could not poll vaults for simulated entry.' });
+      return;
+    }
+    const qRes = BigInt(poll.quote_reserve_raw);
+    const tRes = BigInt(poll.token_reserve_raw);
+    if (qRes <= 0n || tRes <= 0n) {
+      res.status(400).json({ ok: false, error: 'Pool reserves are empty; simulated entry blocked.' });
+      return;
+    }
+
+    const qDec = poll.quote_decimals ?? 9;
+    const tDec = poll.base_decimals ?? 6;
+    const entryQuoteRaw = parseQuoteDisplayToRaw(req.body?.ticketQuoteDisplay ?? '0.5', qDec);
+    if (!entryQuoteRaw || entryQuoteRaw <= 0n) {
+      res.status(400).json({ ok: false, error: 'Provide a positive simulated ticket size.' });
+      return;
+    }
+
+    store.appendObservedSnapshot(network, {
+      slot: poll.slot,
+      observed_at: poll.observed_at,
+      quote_reserve_raw: poll.quote_reserve_raw,
+      token_reserve_raw: poll.token_reserve_raw,
+      quote_decimals: qDec,
+      token_decimals: tDec,
+      quote_mint: poll.quote_mint,
+      base_mint: poll.base_mint,
+      quote_vault: quoteVault,
+      base_vault: baseVault,
+    });
+    const history = store.getObservedSnapshots(network, quoteVault, baseVault, 30);
+    const mevBps = Number.isInteger(req.body?.mevHaircutBps) && req.body.mevHaircutBps >= 0 && req.body.mevHaircutBps <= 2000 ? req.body.mevHaircutBps : 50;
+    const evalState = evaluateLiveWatchSeries({ samples: history, ticketQuoteRaw: entryQuoteRaw, feeBps, mevHaircutBps: mevBps, sampleIntervalSeconds: 10, stableSeconds: 30 });
+
+    const buy = simulateBuy({ quoteReserve: qRes, tokenReserve: tRes, feeBps }, entryQuoteRaw);
+    const tradeId = `obs_tr_${Date.now()}`;
+    store.openObservedPaperTrade({
+      trade_id: tradeId,
+      network,
+      quote_vault: quoteVault,
+      base_vault: baseVault,
+      base_mint: poll.base_mint,
+      quote_mint: poll.quote_mint,
+      quote_decimals: qDec,
+      token_decimals: tDec,
+      status: 'OPEN',
+      entry_slot: poll.slot,
+      entry_at: poll.observed_at,
+      entry_quote_raw: entryQuoteRaw.toString(),
+      entry_tokens_raw: buy.swap.amountOut.toString(),
+      entry_fee_bps: feeBps,
+      depth_clock_passed_at_entry: evalState.depth_clock_passed,
+      note: evalState.depth_clock_passed
+        ? 'SIMULATED buy after live Depth Clock passed (not a real wallet fill).'
+        : 'SIMULATED immediate buy before Depth Clock passed (for attribution comparison).',
+    });
+
+    res.json({
+      ok: true,
+      trade: store.getObservedPaperTradeById(tradeId),
+      attribution: store.getObservedAttribution(),
+    });
+  });
+
+  app.post('/api/observed/trade/close', async (req, res) => {
+    if (!isLocalControlRequest(req)) {
+      res.status(403).json({ ok: false, error: 'Control endpoint rejected external origin.' });
+      return;
+    }
+    const tradeId = String(req.body?.tradeId || '').trim();
+    const trade = store.getObservedPaperTradeById(tradeId);
+    if (!trade) {
+      res.status(404).json({ ok: false, error: 'Observed paper trade not found.' });
+      return;
+    }
+    if (trade.status !== 'OPEN') {
+      res.status(409).json({ ok: false, error: `Trade is already ${trade.status}.` });
+      return;
+    }
+
+    const mevBps = Number.isInteger(req.body?.mevHaircutBps) && req.body.mevHaircutBps >= 0 && req.body.mevHaircutBps <= 2000 ? req.body.mevHaircutBps : 50;
+    const rpcUrl = typeof req.body?.rpcUrl === 'string' && req.body.rpcUrl.trim().length > 0 ? req.body.rpcUrl.trim() : undefined;
+    const poll = await pollLiveVaults({ network: trade.network, quoteVault: trade.quote_vault, baseVault: trade.base_vault, rpcUrl });
+    const nowSec = Math.floor(Date.now() / 1000);
+
+    if (!poll.ok || poll.slot === null || !poll.quote_reserve_raw || !poll.token_reserve_raw || BigInt(poll.quote_reserve_raw) <= 0n || BigInt(poll.token_reserve_raw) <= 0n) {
+      // Honest trap handling: zero cash invented when exit route is empty or unavailable
+      store.closeObservedPaperTrade({
+        trade_id: trade.trade_id,
+        status: 'EXIT_BLOCKED',
+        exit_slot: poll.slot,
+        exit_at: nowSec,
+        exit_proceeds_raw: null,
+        mev_haircut_raw: null,
+        realized_pnl_raw: null,
+        note: `EXIT_BLOCKED: ${poll.error ?? 'Pool reserves empty'}. Zero cash invented.`,
+      });
+      res.json({ ok: true, trade: store.getObservedPaperTradeById(tradeId), attribution: store.getObservedAttribution() });
+      return;
+    }
+
+    const sell = simulateSell(
+      { quoteReserve: BigInt(poll.quote_reserve_raw), tokenReserve: BigInt(poll.token_reserve_raw), feeBps: trade.entry_fee_bps },
+      BigInt(trade.entry_tokens_raw)
+    );
+    const proceeds = sell.swap.amountOut;
+    const haircut = proceeds > 0n ? (proceeds * BigInt(mevBps) + 9999n) / 10000n : 0n;
+    const netProceeds = proceeds > haircut ? proceeds - haircut : 0n;
+    const realizedPnl = netProceeds - BigInt(trade.entry_quote_raw);
+
+    store.closeObservedPaperTrade({
+      trade_id: trade.trade_id,
+      status: 'CLOSED',
+      exit_slot: poll.slot,
+      exit_at: poll.observed_at,
+      exit_proceeds_raw: netProceeds.toString(),
+      mev_haircut_raw: haircut.toString(),
+      realized_pnl_raw: realizedPnl.toString(),
+      note: `SIMULATED exit at slot ${poll.slot} with ${trade.entry_fee_bps} bps fee + ${mevBps} bps MEV haircut.`,
+    });
+
+    res.json({ ok: true, trade: store.getObservedPaperTradeById(tradeId), attribution: store.getObservedAttribution() });
+  });
+
+  app.get('/api/observed/export', (_req, res) => {
+    res.setHeader('Content-Type', 'application/json');
+    res.setHeader('Content-Disposition', 'attachment; filename="solana_observed_ledger_export.json"');
+    res.send(
+      JSON.stringify(
+        {
+          exported_at: new Date().toISOString(),
+          dataset_mode: 'OBSERVED',
+          note: 'Strictly isolated from FIXTURE data. Simulated paper fills only; zero real wallet swaps.',
+          attribution: store.getObservedAttribution(),
+          migrations: store.getObservedMigrations(200),
+          snapshots: store.getAllObservedSnapshots(500),
+          paper_trades: store.getObservedPaperTrades(500),
+        },
+        null,
+        2
+      )
+    );
   });
 
   app.get('/api/export', (_req, res) => {

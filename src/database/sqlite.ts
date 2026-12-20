@@ -3,6 +3,8 @@ import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { buildPrimaryFixtureScenario, FIXTURE_MINT, FIXTURE_POOL } from '../engine/fixtures';
 import { DEFAULT_POLICY, validatePolicy } from '../engine/policy';
+import type { DecodedMigrationResult } from '../engine/migrationDecoder';
+import { resolveQuoteSymbol, type LiveWatchSample } from '../engine/liveWatcher';
 import type {
   ControlMode,
   DecisionRecord,
@@ -12,6 +14,60 @@ import type {
   PolicyConfig,
   SignedDecisionIntent,
 } from '../engine/types';
+
+export interface ObservedPaperTradeRow {
+  trade_id: string;
+  network: 'mainnet-beta' | 'devnet';
+  quote_vault: string;
+  base_vault: string;
+  base_mint: string | null;
+  quote_mint: string | null;
+  quote_decimals: number;
+  token_decimals: number;
+  status: 'OPEN' | 'CLOSED' | 'EXIT_BLOCKED';
+  entry_slot: number;
+  entry_at: number;
+  entry_quote_raw: string;
+  entry_tokens_raw: string;
+  entry_fee_bps: number;
+  depth_clock_passed_at_entry: boolean;
+  exit_slot: number | null;
+  exit_at: number | null;
+  exit_proceeds_raw: string | null;
+  mev_haircut_raw: string | null;
+  realized_pnl_raw: string | null;
+  note: string | null;
+}
+
+export interface ObservedQuotePnlBucket {
+  quote_key: string;
+  quote_mint: string | null;
+  quote_symbol: string;
+  quote_decimals: number;
+  closed_trades: number;
+  gated_closed: number;
+  immediate_closed: number;
+  net_pnl_raw: string;
+  gated_pnl_raw: string;
+  immediate_pnl_raw: string;
+}
+
+export interface ObservedAttributionSummary {
+  migrations_saved: number;
+  confirmed_migrations: number;
+  noop_migrations_rejected: number;
+  snapshots_saved: number;
+  total_trades: number;
+  open_trades: number;
+  closed_trades: number;
+  exit_blocked_trades: number;
+  gated_trades: { wins: number; closed: number; open_or_blocked: number; net_pnl_raw: string };
+  immediate_trades: { wins: number; closed: number; open_or_blocked: number; net_pnl_raw: string };
+  pnl_by_quote: ObservedQuotePnlBucket[];
+  mixed_quote_currencies: boolean;
+  closed_realized_pnl_raw: string;
+  invented_exit_cash_raw: '0';
+}
 
 export class EngineDatabase {
   public readonly db: DatabaseSync;
@@ -31,7 +87,7 @@ export class EngineDatabase {
   }
 
   private runMigrations(): void {
-    const migrationFiles = ['001_initial.sql', '002_v3_1_upgrades.sql'];
+    const migrationFiles = ['001_initial.sql', '002_v3_1_upgrades.sql', '003_observed_ledger.sql'];
     for (const name of migrationFiles) {
       const migrationFile = path.resolve(process.cwd(), 'migrations', name);
       if (fs.existsSync(migrationFile)) {
@@ -711,5 +767,325 @@ export class EngineDatabase {
       throw err;
     }
     this.seedIfEmpty();
+  }
+
+  // ---- Persistent OBSERVED Ledger (strictly isolated from FIXTURE tables) ----
+
+  public saveObservedMigration(m: DecodedMigrationResult): void {
+    this.db
+      .prepare(
+        `INSERT OR REPLACE INTO observed_migrations (
+          signature, network, verdict, slot, block_time, destination_amm,
+          destination_pool_authority, base_mint, quote_mint, base_vault, quote_vault,
+          base_decimals, quote_decimals, base_reserve_raw, quote_reserve_raw,
+          curve_post_base_raw, token_program, warnings_json, reason, observed_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      )
+      .run(
+        m.signature,
+        m.network,
+        m.verdict,
+        m.slot,
+        m.block_time,
+        m.destination_amm,
+        m.destination_pool_authority,
+        m.base_mint,
+        m.quote_mint,
+        m.base_vault,
+        m.quote_vault,
+        m.base_decimals,
+        m.quote_decimals,
+        m.base_reserve_raw,
+        m.quote_reserve_raw,
+        m.curve_post_base_raw,
+        m.token_program,
+        JSON.stringify(m.warnings),
+        m.reason,
+        Math.floor(Date.now() / 1000)
+      );
+  }
+
+  public getObservedMigrations(limit = 20): Array<Record<string, unknown> & { warnings: string[] }> {
+    const rows = this.db
+      .prepare('SELECT * FROM observed_migrations ORDER BY observed_at DESC, slot DESC LIMIT ?')
+      .all(limit) as Array<Record<string, unknown>>;
+    return rows.map((r) => ({
+      ...r,
+      warnings: JSON.parse(String(r.warnings_json || '[]')) as string[],
+    }));
+  }
+
+  public appendObservedSnapshot(network: string, s: LiveWatchSample): void {
+    this.db
+      .prepare(
+        `INSERT INTO observed_vault_snapshots (
+          network, quote_vault, base_vault, slot, observed_at,
+          quote_reserve_raw, token_reserve_raw, quote_decimals, token_decimals,
+          quote_mint, base_mint
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      )
+      .run(
+        network,
+        s.quote_vault,
+        s.base_vault,
+        s.slot,
+        s.observed_at,
+        s.quote_reserve_raw,
+        s.token_reserve_raw,
+        s.quote_decimals,
+        s.token_decimals,
+        s.quote_mint,
+        s.base_mint
+      );
+  }
+
+  public getObservedSnapshots(network: string, quoteVault: string, baseVault: string, limit = 30): LiveWatchSample[] {
+    const rows = this.db
+      .prepare(
+        `SELECT * FROM observed_vault_snapshots
+         WHERE network = ? AND quote_vault = ? AND base_vault = ?
+         ORDER BY id DESC LIMIT ?`
+      )
+      .all(network, quoteVault, baseVault, limit) as Array<Record<string, unknown>>;
+    return rows.reverse().map((r) => ({
+      slot: Number(r.slot),
+      observed_at: Number(r.observed_at),
+      quote_reserve_raw: String(r.quote_reserve_raw),
+      token_reserve_raw: String(r.token_reserve_raw),
+      quote_decimals: Number(r.quote_decimals),
+      token_decimals: Number(r.token_decimals),
+      quote_mint: r.quote_mint ? String(r.quote_mint) : null,
+      base_mint: r.base_mint ? String(r.base_mint) : null,
+      quote_vault: String(r.quote_vault),
+      base_vault: String(r.base_vault),
+    }));
+  }
+
+  public getAllObservedSnapshots(limit = 500): LiveWatchSample[] {
+    const rows = this.db
+      .prepare('SELECT * FROM observed_vault_snapshots ORDER BY id DESC LIMIT ?')
+      .all(limit) as Array<Record<string, unknown>>;
+    return rows.reverse().map((r) => ({
+      slot: Number(r.slot),
+      observed_at: Number(r.observed_at),
+      quote_reserve_raw: String(r.quote_reserve_raw),
+      token_reserve_raw: String(r.token_reserve_raw),
+      quote_decimals: Number(r.quote_decimals),
+      token_decimals: Number(r.token_decimals),
+      quote_mint: r.quote_mint ? String(r.quote_mint) : null,
+      base_mint: r.base_mint ? String(r.base_mint) : null,
+      quote_vault: String(r.quote_vault),
+      base_vault: String(r.base_vault),
+    }));
+  }
+
+  public clearObservedSnapshots(network?: string, quoteVault?: string, baseVault?: string): void {
+    if (network && quoteVault && baseVault) {
+      this.db
+        .prepare('DELETE FROM observed_vault_snapshots WHERE network = ? AND quote_vault = ? AND base_vault = ?')
+        .run(network, quoteVault, baseVault);
+    } else {
+      this.db.exec('DELETE FROM observed_vault_snapshots;');
+    }
+  }
+
+  public openObservedPaperTrade(t: Omit<ObservedPaperTradeRow, 'exit_slot' | 'exit_at' | 'exit_proceeds_raw' | 'mev_haircut_raw' | 'realized_pnl_raw'>): void {
+    this.db
+      .prepare(
+        `INSERT INTO observed_paper_trades (
+          trade_id, network, quote_vault, base_vault, base_mint, quote_mint,
+          quote_decimals, token_decimals, status, entry_slot, entry_at,
+          entry_quote_raw, entry_tokens_raw, entry_fee_bps, depth_clock_passed_at_entry, note
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      )
+      .run(
+        t.trade_id,
+        t.network,
+        t.quote_vault,
+        t.base_vault,
+        t.base_mint,
+        t.quote_mint,
+        t.quote_decimals,
+        t.token_decimals,
+        t.status,
+        t.entry_slot,
+        t.entry_at,
+        t.entry_quote_raw,
+        t.entry_tokens_raw,
+        t.entry_fee_bps,
+        t.depth_clock_passed_at_entry ? 1 : 0,
+        t.note
+      );
+  }
+
+  public getObservedPaperTradeById(tradeId: string): ObservedPaperTradeRow | null {
+    const r = this.db
+      .prepare('SELECT * FROM observed_paper_trades WHERE trade_id = ?')
+      .get(tradeId) as Record<string, unknown> | undefined;
+    return r ? this.mapObservedTrade(r) : null;
+  }
+
+  public closeObservedPaperTrade(params: {
+    trade_id: string;
+    status: 'CLOSED' | 'EXIT_BLOCKED';
+    exit_slot: number | null;
+    exit_at: number;
+    exit_proceeds_raw: string | null;
+    mev_haircut_raw: string | null;
+    realized_pnl_raw: string | null;
+    note: string;
+  }): void {
+    this.db
+      .prepare(
+        `UPDATE observed_paper_trades
+         SET status = ?, exit_slot = ?, exit_at = ?, exit_proceeds_raw = ?,
+             mev_haircut_raw = ?, realized_pnl_raw = ?, note = ?
+         WHERE trade_id = ?`
+      )
+      .run(
+        params.status,
+        params.exit_slot,
+        params.exit_at,
+        params.exit_proceeds_raw,
+        params.mev_haircut_raw,
+        params.realized_pnl_raw,
+        params.note,
+        params.trade_id
+      );
+  }
+
+  private mapObservedTrade(r: Record<string, unknown>): ObservedPaperTradeRow {
+    return {
+      trade_id: String(r.trade_id),
+      network: (r.network === 'devnet' ? 'devnet' : 'mainnet-beta'),
+      quote_vault: String(r.quote_vault),
+      base_vault: String(r.base_vault),
+      base_mint: r.base_mint ? String(r.base_mint) : null,
+      quote_mint: r.quote_mint ? String(r.quote_mint) : null,
+      quote_decimals: Number(r.quote_decimals),
+      token_decimals: Number(r.token_decimals),
+      status: r.status as ObservedPaperTradeRow['status'],
+      entry_slot: Number(r.entry_slot),
+      entry_at: Number(r.entry_at),
+      entry_quote_raw: String(r.entry_quote_raw),
+      entry_tokens_raw: String(r.entry_tokens_raw),
+      entry_fee_bps: Number(r.entry_fee_bps),
+      depth_clock_passed_at_entry: Number(r.depth_clock_passed_at_entry) === 1,
+      exit_slot: r.exit_slot !== null && r.exit_slot !== undefined ? Number(r.exit_slot) : null,
+      exit_at: r.exit_at !== null && r.exit_at !== undefined ? Number(r.exit_at) : null,
+      exit_proceeds_raw: r.exit_proceeds_raw !== null && r.exit_proceeds_raw !== undefined ? String(r.exit_proceeds_raw) : null,
+      mev_haircut_raw: r.mev_haircut_raw !== null && r.mev_haircut_raw !== undefined ? String(r.mev_haircut_raw) : null,
+      realized_pnl_raw: r.realized_pnl_raw !== null && r.realized_pnl_raw !== undefined ? String(r.realized_pnl_raw) : null,
+      note: r.note ? String(r.note) : null,
+    };
+  }
+
+  public getObservedPaperTrades(limit = 30): ObservedPaperTradeRow[] {
+    const rows = this.db
+      .prepare('SELECT * FROM observed_paper_trades ORDER BY entry_at DESC, rowid DESC LIMIT ?')
+      .all(limit) as Array<Record<string, unknown>>;
+    return rows.map((r) => this.mapObservedTrade(r));
+  }
+
+  public getObservedAttribution(): ObservedAttributionSummary {
+    const migTotal = (this.db.prepare('SELECT COUNT(*) AS cnt FROM observed_migrations').get() as { cnt: number }).cnt;
+    const migConf = (this.db.prepare("SELECT COUNT(*) AS cnt FROM observed_migrations WHERE verdict = 'CONFIRMED_MIGRATION'").get() as { cnt: number }).cnt;
+    const migNoop = (this.db.prepare("SELECT COUNT(*) AS cnt FROM observed_migrations WHERE verdict = 'ALREADY_MIGRATED_NOOP'").get() as { cnt: number }).cnt;
+    const snapTotal = (this.db.prepare('SELECT COUNT(*) AS cnt FROM observed_vault_snapshots').get() as { cnt: number }).cnt;
+    const trades = this.getObservedPaperTrades(500);
+
+    const summarize = (list: ObservedPaperTradeRow[]) => {
+      let wins = 0;
+      let closed = 0;
+      let openOrBlocked = 0;
+      let net = 0n;
+      for (const t of list) {
+        if (t.status === 'CLOSED' && t.realized_pnl_raw !== null) {
+          closed++;
+          const pnl = BigInt(t.realized_pnl_raw);
+          if (pnl > 0n) wins++;
+          net += pnl;
+        } else {
+          openOrBlocked++;
+        }
+      }
+      return { wins, closed, open_or_blocked: openOrBlocked, net_pnl_raw: net.toString() };
+    };
+
+    const gated = summarize(trades.filter((t) => t.depth_clock_passed_at_entry));
+    const immediate = summarize(trades.filter((t) => !t.depth_clock_passed_at_entry));
+
+    const buckets = new Map<string, {
+      quote_mint: string | null;
+      quote_symbol: string;
+      quote_decimals: number;
+      closed_trades: number;
+      gated_closed: number;
+      immediate_closed: number;
+      net_pnl: bigint;
+      gated_pnl: bigint;
+      immediate_pnl: bigint;
+    }>();
+
+    for (const t of trades) {
+      if (t.status !== 'CLOSED' || t.realized_pnl_raw === null) continue;
+      const key = `${t.quote_mint ?? 'unknown'}:${t.quote_decimals}`;
+      const existing = buckets.get(key) ?? {
+        quote_mint: t.quote_mint,
+        quote_symbol: resolveQuoteSymbol(t.quote_mint, t.quote_decimals),
+        quote_decimals: t.quote_decimals,
+        closed_trades: 0,
+        gated_closed: 0,
+        immediate_closed: 0,
+        net_pnl: 0n,
+        gated_pnl: 0n,
+        immediate_pnl: 0n,
+      };
+      const pnl = BigInt(t.realized_pnl_raw);
+      existing.closed_trades++;
+      existing.net_pnl += pnl;
+      if (t.depth_clock_passed_at_entry) {
+        existing.gated_closed++;
+        existing.gated_pnl += pnl;
+      } else {
+        existing.immediate_closed++;
+        existing.immediate_pnl += pnl;
+      }
+      buckets.set(key, existing);
+    }
+
+    const pnlByQuote: ObservedQuotePnlBucket[] = Array.from(buckets.entries()).map(([quote_key, b]) => ({
+      quote_key,
+      quote_mint: b.quote_mint,
+      quote_symbol: b.quote_symbol,
+      quote_decimals: b.quote_decimals,
+      closed_trades: b.closed_trades,
+      gated_closed: b.gated_closed,
+      immediate_closed: b.immediate_closed,
+      net_pnl_raw: b.net_pnl.toString(),
+      gated_pnl_raw: b.gated_pnl.toString(),
+      immediate_pnl_raw: b.immediate_pnl.toString(),
+    }));
+
+    const mixedQuotes = pnlByQuote.length > 1;
+    // Never silently add raw base units across different quote currencies/decimals
+    const singleClosedPnl = pnlByQuote.length === 1 ? pnlByQuote[0].net_pnl_raw : '0';
+
+    return {
+      migrations_saved: migTotal,
+      confirmed_migrations: migConf,
+      noop_migrations_rejected: migNoop,
+      snapshots_saved: snapTotal,
+      total_trades: trades.length,
+      open_trades: trades.filter((t) => t.status === 'OPEN').length,
+      closed_trades: trades.filter((t) => t.status === 'CLOSED').length,
+      exit_blocked_trades: trades.filter((t) => t.status === 'EXIT_BLOCKED').length,
+      gated_trades: gated,
+      immediate_trades: immediate,
+      pnl_by_quote: pnlByQuote,
+      mixed_quote_currencies: mixedQuotes,
+      closed_realized_pnl_raw: mixedQuotes ? 'MIXED' : singleClosedPnl,
+      invented_exit_cash_raw: '0',
+    };
   }
 }

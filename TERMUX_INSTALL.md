@@ -102,3 +102,9 @@ This script:
   npm cache clean --force
   pkg clean
   ```
+- **Optional short launcher alias (`start-sol`):**
+  ```bash
+  echo "alias start-sol='cd ~/solana-engine-main && termux-wake-lock 2>/dev/null || true && NODE_ENV=production npm start'" >> ~/.bashrc && source ~/.bashrc
+  ```
+  Then simply type `start-sol` to launch the server anytime.
+
