@@ -1,0 +1,6 @@
+{
+  "name": "Solana Intelligence Engine V2",
+  "description": "Local read-only Solana market intelligence, six-agent exit feasibility engine, deterministic replay lab, and isolated paper-trading dashboard.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

@@ -1,0 +1,344 @@
+{
+  "report_id": "fxrep_1797767782370",
+  "run_at": "2026-12-20T11:56:22.370Z",
+  "total_tests": 18,
+  "passed_tests": 18,
+  "failed_tests": 0,
+  "all_critical_passed": true,
+  "gate_summary": {
+    "phase_1_solana": {
+      "passed": 15,
+      "total": 15,
+      "ok": true
+    },
+    "phase_2_replay": {
+      "passed": 2,
+      "total": 2,
+      "ok": true
+    },
+    "phase_3_equities": {
+      "passed": 1,
+      "total": 1,
+      "ok": true
+    }
+  },
+  "results": [
+    {
+      "id": "FX-01",
+      "title": "Exact Constant-Product Round-Trip Math",
+      "category": "Mathematics",
+      "gate": "PHASE_1_SOLANA",
+      "critical": true,
+      "passed": true,
+      "expected": "buy 100 -> 990 tokens, reserves (10100, 99010), sell 990 -> 99 quote, loss=1",
+      "actual": "buy 100 -> 990 tokens, reserves (10100, 99010), sell 990 -> 99 quote, loss=1",
+      "evidence": {
+        "tokens_out": "990",
+        "post_buy_quote": "10100",
+        "post_buy_token": "99010",
+        "sell_proceeds": "99",
+        "loss_quote": "1"
+      }
+    },
+    {
+      "id": "FX-02",
+      "title": "Depth Clock Reset & Duplicate Rejection",
+      "category": "Agents (Depth Clock)",
+      "gate": "PHASE_1_SOLANA",
+      "critical": true,
+      "passed": true,
+      "expected": "clean eligible=21s (3 distinct); duplicate at 16s stays blocked",
+      "actual": "clean eligible=21s (distinct=3); duplicate passed=false (distinct=1)",
+      "evidence": {
+        "clean_first_eligible": 21,
+        "duplicate_passed": false,
+        "duplicate_distinct": 1
+      }
+    },
+    {
+      "id": "FX-03",
+      "title": "Lookalike Fake Pool Rejected by Identity",
+      "category": "Agents (Handoff Tracer)",
+      "gate": "PHASE_1_SOLANA",
+      "critical": true,
+      "passed": true,
+      "expected": "linked=POOL_CPMM_ALPHA_11111111111111111111111111; rejected lookalike=POOL_FAKE_COPY_999999999999999999999999999",
+      "actual": "status=POOL_LINKED; linked=POOL_CPMM_ALPHA_11111111111111111111111111; rejected=POOL_FAKE_COPY_999999999999999999999999999",
+      "evidence": {
+        "rejected_lookalikes": [
+          {
+            "pool": "POOL_FAKE_COPY_999999999999999999999999999",
+            "event_id": "ev_lookalike_pool",
+            "ticker": "ALPHA",
+            "failed_checks": [
+              "mint_mismatch(MINT_FAKE_SAME_SYMBOL_99999999999999999999 != MINT_FIX_ALPHA_111111111111111111111111111)",
+              "missing_curve_inner_instruction_link",
+              "unsupported_program(UnknownFakeProgram11111111111111111111111)"
+            ],
+            "raw_hash": "405f36804f1a7718794e16aa96241d81"
+          }
+        ]
+      }
+    },
+    {
+      "id": "FX-04",
+      "title": "Shared Vault Routes Collapse to One Failure Point",
+      "category": "Agents (Route Cartographer)",
+      "gate": "PHASE_1_SOLANA",
+      "critical": true,
+      "passed": true,
+      "expected": "status=NO_BACKUP, unique_sources=1, collapsed_duplicates=2",
+      "actual": "status=NO_BACKUP, unique_sources=1, collapsed_duplicates=2",
+      "evidence": {
+        "unique_routes": 1,
+        "reason": "NO_BACKUP: 3 quotes collapsed to 1 route(s); removing POOL_CPMM_ALPHA_11111111111111111111111111 leaves 0 independent exits."
+      }
+    },
+    {
+      "id": "FX-05",
+      "title": "LP Withdrawal Masked by Buy Flow",
+      "category": "Agents (Reserve Keeper)",
+      "gate": "PHASE_1_SOLANA",
+      "critical": true,
+      "passed": true,
+      "expected": "status=OK, gap=0, material_withdrawal_detected=true (1200 bps)",
+      "actual": "status=OK, gap=0, material_withdrawal=true (1200 bps)",
+      "evidence": {
+        "waterfall_steps": 6,
+        "withdrawal_bps": 1200
+      }
+    },
+    {
+      "id": "FX-06",
+      "title": "Delayed / Stale Quote Treated as UNKNOWN",
+      "category": "Data Quality",
+      "gate": "PHASE_1_SOLANA",
+      "critical": true,
+      "passed": true,
+      "expected": "status=UNKNOWN (never assumed zero risk)",
+      "actual": "status=UNKNOWN",
+      "evidence": {
+        "reason": "All 3 quote responses exceeded max_quote_age=6s."
+      }
+    },
+    {
+      "id": "FX-07",
+      "title": "Token Decimal Precision Mismatch Blocked",
+      "category": "Agents (Reserve Keeper)",
+      "gate": "PHASE_1_SOLANA",
+      "critical": true,
+      "passed": true,
+      "expected": "status=DECIMAL_MISMATCH",
+      "actual": "status=DECIMAL_MISMATCH",
+      "evidence": {
+        "reason": "Decimal mismatch: quote (6 vs 9), token (6 vs 6)."
+      }
+    },
+    {
+      "id": "FX-08",
+      "title": "Policy JSON Schema Validation Gate",
+      "category": "Policy Engine",
+      "gate": "PHASE_1_SOLANA",
+      "critical": true,
+      "passed": true,
+      "expected": "valid policy accepted; incomplete/CLMM policy rejected with errors",
+      "actual": "good=true; bad=false (71 errors)",
+      "evidence": {
+        "sample_errors": [
+          "Missing required field: token_mint",
+          "Missing required field: activation_time",
+          "Missing required field: network",
+          "Missing required field: min_commitment"
+        ]
+      }
+    },
+    {
+      "id": "FX-09",
+      "title": "Temporal Causality (No Lookahead Bias)",
+      "category": "Event Engine",
+      "gate": "PHASE_2_REPLAY",
+      "critical": true,
+      "passed": true,
+      "expected": "reject event where available_at > decision_time",
+      "actual": "valid=false, violations=1",
+      "evidence": {
+        "violations": [
+          "Lookahead violation: event ev_future available_at=1050 > decision_time=1000"
+        ]
+      }
+    },
+    {
+      "id": "FX-10",
+      "title": "Block Retraction & Rollback Audit History",
+      "category": "Rollback",
+      "gate": "PHASE_2_REPLAY",
+      "critical": true,
+      "passed": true,
+      "expected": "event invalidated; dependent decisions preserved with correction_id=corr_fx_01",
+      "actual": "invalidated=1; superseded=3",
+      "evidence": {
+        "invalidated_events": [
+          "ev_lp_withdrawal_masked"
+        ],
+        "superseded_decisions": [
+          "dec_reserve_check",
+          "dec_depth_reset_8s",
+          "dec_blocked_exit_sample"
+        ]
+      }
+    },
+    {
+      "id": "FX-11",
+      "title": "Interrupted Database Write (Atomic Rollback)",
+      "category": "Persistence (SQLite WAL)",
+      "gate": "PHASE_1_SOLANA",
+      "critical": true,
+      "passed": true,
+      "expected": "rolledBack=true, orphanedRows=0",
+      "actual": "rolledBack=true, orphanedRows=0",
+      "evidence": {
+        "detail": "SIMULATED_CRASH_BEFORE_COMMIT (WAL transaction cleanly rolled back)"
+      }
+    },
+    {
+      "id": "FX-12",
+      "title": "Restart Recovery During EXIT_BLOCKED",
+      "category": "Persistence (SQLite WAL)",
+      "gate": "PHASE_1_SOLANA",
+      "critical": true,
+      "passed": true,
+      "expected": "status=EXIT_BLOCKED, inventedCash=0, duplicateFills=0",
+      "actual": "status=EXIT_BLOCKED, inventedCash=0, duplicateFills=0",
+      "evidence": {
+        "recoveredStatus": "EXIT_BLOCKED",
+        "inventedCash": "0",
+        "duplicateFills": 0
+      }
+    },
+    {
+      "id": "FX-13",
+      "title": "Roundtrip Lab Accepted Ticket & CLMM Rejection",
+      "category": "Agents (Roundtrip Lab)",
+      "gate": "PHASE_1_SOLANA",
+      "critical": true,
+      "passed": true,
+      "expected": "CPMM ACCEPT size=100; CLMM_UNSUPPORTED SKIP",
+      "actual": "CPMM=ACCEPT size=100; CLMM=SKIP",
+      "evidence": {
+        "accepted_size": "100",
+        "token_min": "990",
+        "clmm_reason": "adapter=CLMM_UNSUPPORTED (unpriceable)"
+      }
+    },
+    {
+      "id": "FX-14",
+      "title": "Strict Raw Integer Validation",
+      "category": "Core Math (V3.1)",
+      "gate": "PHASE_1_SOLANA",
+      "critical": true,
+      "passed": true,
+      "expected": "reject bool, float, decimal string, negative (5/5)",
+      "actual": "rejected=5/5",
+      "evidence": {
+        "rejected_inputs": [
+          "true",
+          "false",
+          "100.5",
+          "\"100.0\"",
+          "-1"
+        ]
+      }
+    },
+    {
+      "id": "FX-15",
+      "title": "Live RPC Jitter Gap Rule (1.5x Interval)",
+      "category": "Policy Engine (V3.1)",
+      "gate": "PHASE_1_SOLANA",
+      "critical": true,
+      "passed": true,
+      "expected": "5s/6s rejected on mainnet-beta; 5s/8s accepted",
+      "actual": "5s/6s valid=false; 5s/8s valid=true",
+      "evidence": {
+        "rejected_errors": [
+          "max_gap_seconds (6) must be >= ceil(1.5 * sample_interval_seconds) = 8 when synthetic_fixture_mode=false"
+        ]
+      }
+    },
+    {
+      "id": "FX-16",
+      "title": "DB Partial Unique Index (1 Open Ticket/Mint)",
+      "category": "Persistence (SQLite WAL)",
+      "gate": "PHASE_1_SOLANA",
+      "critical": true,
+      "passed": true,
+      "expected": "SQLite rejects duplicate OPEN row for mint in EXIT_BLOCKED",
+      "actual": "BLOCKED_AT_DB",
+      "evidence": {
+        "blockedAtDb": true,
+        "error": "UNIQUE constraint failed: paper_positions.mint"
+      }
+    },
+    {
+      "id": "FX-17",
+      "title": "Deterministic MEV Haircut & Locked Budget",
+      "category": "Agents (Roundtrip Lab)",
+      "gate": "PHASE_1_SOLANA",
+      "critical": true,
+      "passed": true,
+      "expected": "200 bps haircut deducted conservatively; locked=80 tracked separately",
+      "actual": "mev_haircut=2, threshold=loss_quote<=25; loss_bps<=2500; daily_remaining=20; locked=80; mev_bps=200; fee_model=RETAINED_IN_INPUT",
+      "evidence": {
+        "mev_haircut_quote_raw": "2",
+        "status": "ACCEPT"
+      }
+    },
+    {
+      "id": "FX-18",
+      "title": "Equities OrderBookWalker (Phase 3 Isolated)",
+      "category": "Adapters (Equities)",
+      "gate": "PHASE_3_EQUITIES",
+      "critical": false,
+      "passed": true,
+      "expected": "crossed book rejected; valid descending bids + partial fill 3/4",
+      "actual": "crossedRejected=true; status=PARTIAL; filled=3",
+      "evidence": {
+        "requested": 4,
+        "filled": 3,
+        "remaining": 1,
+        "average_price": 11.333333333333334,
+        "notional": 34,
+        "fills": [
+          {
+            "quantity": 2,
+            "price": 11
+          },
+          {
+            "quantity": 1,
+            "price": 12
+          }
+        ],
+        "status": "PARTIAL"
+      }
+    }
+  ],
+  "sample_accepted_ticket": {
+    "mint": "MINT_FIX_ALPHA_111111111111111111111111111",
+    "pool": "POOL_CPMM_ALPHA_11111111111111111111111111",
+    "policy_version": "v3.1.0-fixture",
+    "snapshot_hash": "dde15af65821f01286456e203def53cc",
+    "size_quote_raw": "100",
+    "token_min_raw": "990",
+    "immediate_sell_proceeds": "99",
+    "shock_sell_proceeds": "96",
+    "lp_removal_sell_proceeds": "99"
+  },
+  "sample_blocked_exit": {
+    "mint": "MINT_STRESS_TRAP_7777777777777777777777",
+    "pool": "POOL_TRAP_EMPTY_777777777777777777777777",
+    "status": "EXIT_BLOCKED",
+    "qty_token_raw": "990",
+    "cost_basis_quote_raw": "100",
+    "cash_credited": "0",
+    "reason": "Pool drained; no valid sell route available. Tokens remain exposed on paper ledger."
+  }
+}
